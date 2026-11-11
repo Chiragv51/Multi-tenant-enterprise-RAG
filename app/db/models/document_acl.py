@@ -97,7 +97,9 @@ class DocumentACL(Base):
     )
     user: Mapped["User | None"] = relationship(  # noqa: F821
         foreign_keys="[DocumentACL.tenant_id, DocumentACL.user_id]",
+        overlaps="acl_entries,document",
     )
     group: Mapped["Group | None"] = relationship(  # noqa: F821
         foreign_keys="[DocumentACL.tenant_id, DocumentACL.group_id]",
+        overlaps="acl_entries,document,user",
     )
