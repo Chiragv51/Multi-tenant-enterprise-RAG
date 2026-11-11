@@ -3,7 +3,7 @@
 import uuid
 from datetime import datetime
 
-from sqlalchemy import ForeignKey, String, UniqueConstraint, text
+from sqlalchemy import Computed, ForeignKey, String, UniqueConstraint, text
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -17,8 +17,10 @@ class User(Base):
         # Composite unique so (tenant_id, id) can be used as a composite FK target
         # from child tables — prevents cross-tenant ID reuse attacks.
         UniqueConstraint("tenant_id", "id", name="uq_users_tenant_id"),
-        # Email must be unique within a tenant (not globally)
-        UniqueConstraint("tenant_id", "email", name="uq_users_tenant_email"),
+        # Normalized email must be unique within a tenant (not globally)
+        UniqueConstraint(
+            "tenant_id", "normalized_email", name="uq_users_tenant_normalized_email"
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(
@@ -33,6 +35,12 @@ class User(Base):
         index=True,
     )
     email: Mapped[str] = mapped_column(String(320), nullable=False)
+    # PostgreSQL GENERATED ALWAYS AS (lower(btrim(email))) STORED
+    normalized_email: Mapped[str] = mapped_column(
+        String(320),
+        Computed("lower(btrim(email))", persisted=True),
+        nullable=False,
+    )
     role: Mapped[str] = mapped_column(
         String(64), nullable=False, server_default="employee"
     )

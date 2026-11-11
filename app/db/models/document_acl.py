@@ -1,18 +1,19 @@
-"""DocumentACL — per-document access control entries.
+"""DocumentACL — per-document access control entries (Option B).
 
-principal_type controls who the principal_id refers to:
-  - 'user'   → principal_id = users.id
-  - 'group'  → principal_id = groups.id
-  - 'tenant' → principal_id is NULL (all users of the tenant can access)
+principal_type controls whether access is user-specific, group-specific, or tenant-wide:
+  - 'user'   → user_id IS NOT NULL, group_id IS NULL
+  - 'group'  → group_id IS NOT NULL, user_id IS NULL
+  - 'tenant' → user_id IS NULL, group_id IS NULL (all users of the tenant can access)
 
-AGENTS.md rule: ACL is evaluated INSIDE the DB query, never post-fetch in Python.
+Both user_id and group_id carry composite foreign keys (tenant_id + id) to guarantee
+referential integrity and eliminate cross-tenant association attacks.
 """
 
 import enum
 import uuid
 from datetime import datetime
 
-from sqlalchemy import Enum, ForeignKeyConstraint, Index, text
+from sqlalchemy import CheckConstraint, Enum, ForeignKeyConstraint, Index, text
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -36,12 +37,36 @@ class DocumentACL(Base):
             ondelete="CASCADE",
             name="fk_document_acl_document",
         ),
-        # Retrieval hot-path index: given a document, find all matching ACL entries fast
+        # Composite FK to users table (Option B)
+        ForeignKeyConstraint(
+            ["tenant_id", "user_id"],
+            ["users.tenant_id", "users.id"],
+            ondelete="CASCADE",
+            name="fk_document_acl_user",
+        ),
+        # Composite FK to groups table (Option B)
+        ForeignKeyConstraint(
+            ["tenant_id", "group_id"],
+            ["groups.tenant_id", "groups.id"],
+            ondelete="CASCADE",
+            name="fk_document_acl_group",
+        ),
+        # Indexes for fast lookup
+        Index("ix_document_acl_tenant_user", "tenant_id", "user_id"),
+        Index("ix_document_acl_tenant_group", "tenant_id", "group_id"),
         Index(
             "ix_document_acl_lookup",
             "document_id",
             "principal_type",
-            "principal_id",
+            "user_id",
+            "group_id",
+        ),
+        # Check constraint: target matches principal_type exactly
+        CheckConstraint(
+            "(principal_type = 'tenant' AND user_id IS NULL AND group_id IS NULL) OR "
+            "(principal_type = 'user' AND user_id IS NOT NULL AND group_id IS NULL) OR "
+            "(principal_type = 'group' AND group_id IS NOT NULL AND user_id IS NULL)",
+            name="ck_document_acl_principal_target",
         ),
     )
 
@@ -58,8 +83,9 @@ class DocumentACL(Base):
         Enum(PrincipalType, name="principal_type"),
         nullable=False,
     )
-    # NULL means tenant-wide access (principal_type == 'tenant')
-    principal_id: Mapped[uuid.UUID | None] = mapped_column(
+    # Option B: non-polymorphic, composite-FK protected targets
+    user_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
+    group_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True), nullable=True
     )
     created_at: Mapped[datetime] = timestamp_now()
@@ -68,4 +94,10 @@ class DocumentACL(Base):
     document: Mapped["Document"] = relationship(  # noqa: F821
         back_populates="acl_entries",
         foreign_keys="[DocumentACL.tenant_id, DocumentACL.document_id]",
+    )
+    user: Mapped["User | None"] = relationship(  # noqa: F821
+        foreign_keys="[DocumentACL.tenant_id, DocumentACL.user_id]",
+    )
+    group: Mapped["Group | None"] = relationship(  # noqa: F821
+        foreign_keys="[DocumentACL.tenant_id, DocumentACL.group_id]",
     )

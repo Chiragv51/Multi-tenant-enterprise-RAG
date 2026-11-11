@@ -308,7 +308,8 @@ async def seed_tenant(session: AsyncSession, data: dict) -> Tenant:
             tenant_id=tenant.id,
             document_id=doc.id,
             principal_type=PrincipalType.tenant,
-            principal_id=None,
+            user_id=None,
+            group_id=None,
         )
         session.add(acl)
         logger.info("    Created chunk and tenant-wide ACL for '%s'", doc.title)
