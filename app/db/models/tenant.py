@@ -4,7 +4,7 @@ import enum
 import uuid
 from datetime import datetime
 
-from sqlalchemy import Boolean, DateTime, Enum, Integer, String, text
+from sqlalchemy import Boolean, DateTime, Enum, Index, Integer, String, func, text
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -20,6 +20,22 @@ class TenantStatus(enum.StrEnum):
 
 class Tenant(Base):
     __tablename__ = "tenants"
+
+    __table_args__ = (
+        # Partial unique index ensuring at most one platform tenant (Migration 0005)
+        Index(
+            "uq_tenants_is_platform",
+            "is_platform",
+            unique=True,
+            postgresql_where=text("is_platform = true"),
+        ),
+        # Case-insensitive unique tenant name globally (Migration 0005)
+        Index(
+            "uq_tenants_lower_name",
+            func.lower(func.btrim(text("name"))),
+            unique=True,
+        ),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True),

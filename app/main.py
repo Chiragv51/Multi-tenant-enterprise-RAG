@@ -10,9 +10,12 @@ from sqlalchemy import select
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.routing import Match
 
+from app.api.v1.admin_tenants import router as admin_tenants_router
 from app.api.v1.api_keys import router as api_keys_router
 from app.api.v1.auth import router as auth_router
+from app.api.v1.documents import router as documents_router
 from app.api.v1.health import router as health_router
+from app.api.v1.users import router as users_router
 from app.core.config import get_settings
 from app.core.security import (
     AuthError,
@@ -21,7 +24,7 @@ from app.core.security import (
     verify_access_token,
 )
 from app.core.tenant import TenantContext
-from app.db.models import APIKey
+from app.db.models import APIKey, Group, Tenant, TenantStatus, User, UserGroup
 from app.db.session import AsyncSessionLocal, close_db, set_tenant_context
 
 settings = get_settings()
@@ -140,11 +143,82 @@ async def tenant_auth_middleware(request: Request, call_next):
                 },
             )
 
+        claim_tenant_id = uuid.UUID(claims["tenant_id"])
+        claim_user_id = uuid.UUID(claims["user_id"])
+
+        # Re-verify tenant and user directly against DB
+        async with AsyncSessionLocal() as session:
+            async with session.begin():
+                # 1. Verify tenant exists
+                tenant_stmt = select(Tenant).where(Tenant.id == claim_tenant_id)
+                tenant = (await session.execute(tenant_stmt)).scalar_one_or_none()
+                if not tenant:
+                    return JSONResponse(
+                        status_code=status.HTTP_401_UNAUTHORIZED,
+                        headers={"X-Request-ID": request_id},
+                        content={
+                            "error": {
+                                "code": "UNAUTHORIZED",
+                                "message": "Tenant not found.",
+                                "request_id": request_id,
+                            }
+                        },
+                    )
+
+                # 2. Check tenant status (must be active)
+                if tenant.status != TenantStatus.active:
+                    return JSONResponse(
+                        status_code=status.HTTP_403_FORBIDDEN,
+                        headers={"X-Request-ID": request_id},
+                        content={
+                            "error": {
+                                "code": "FORBIDDEN",
+                                "message": f"Tenant is {tenant.status.value}.",
+                                "request_id": request_id,
+                            }
+                        },
+                    )
+
+                # 3. Scope session to tenant to respect RLS
+                await set_tenant_context(session, claim_tenant_id)
+
+                # 4. Verify user exists and belongs to this tenant
+                user_stmt = select(User).where(
+                    User.tenant_id == claim_tenant_id,
+                    User.id == claim_user_id,
+                )
+                user = (await session.execute(user_stmt)).scalar_one_or_none()
+                if not user:
+                    return JSONResponse(
+                        status_code=status.HTTP_401_UNAUTHORIZED,
+                        headers={"X-Request-ID": request_id},
+                        content={
+                            "error": {
+                                "code": "UNAUTHORIZED",
+                                "message": "User not found or revoked.",
+                                "request_id": request_id,
+                            }
+                        },
+                    )
+
+                # 5. Fetch fresh authoritative groups and map role from DB
+                groups_stmt = (
+                    select(Group.name)
+                    .join(UserGroup, UserGroup.group_id == Group.id)
+                    .where(
+                        UserGroup.tenant_id == claim_tenant_id,
+                        UserGroup.user_id == user.id,
+                        Group.tenant_id == claim_tenant_id,
+                    )
+                    .order_by(Group.name)
+                )
+                fresh_groups = list((await session.scalars(groups_stmt)).all())
+
         request.state.tenant_context = TenantContext(
-            tenant_id=uuid.UUID(claims["tenant_id"]),
-            user_id=uuid.UUID(claims["user_id"]),
-            role=claims["role"],
-            groups=claims["groups"],
+            tenant_id=claim_tenant_id,
+            user_id=claim_user_id,
+            role=user.role,
+            groups=fresh_groups,
             principal_type="user",
         )
         return await call_next(request)
@@ -169,6 +243,36 @@ async def tenant_auth_middleware(request: Request, call_next):
 
     async with AsyncSessionLocal() as session:
         async with session.begin():
+            # 1. Verify tenant exists and check status
+            tenant_stmt = select(Tenant).where(Tenant.id == tenant_hint)
+            tenant = (await session.execute(tenant_stmt)).scalar_one_or_none()
+            if not tenant:
+                return JSONResponse(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    headers={"X-Request-ID": request_id},
+                    content={
+                        "error": {
+                            "code": "UNAUTHORIZED",
+                            "message": "Invalid API key.",
+                            "request_id": request_id,
+                        }
+                    },
+                )
+
+            if tenant.status != TenantStatus.active:
+                return JSONResponse(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    headers={"X-Request-ID": request_id},
+                    content={
+                        "error": {
+                            "code": "FORBIDDEN",
+                            "message": f"Tenant is {tenant.status.value}.",
+                            "request_id": request_id,
+                        }
+                    },
+                )
+
+            # 2. Scope session to tenant to respect RLS
             await set_tenant_context(session, tenant_hint)
             stmt = select(APIKey).where(
                 APIKey.tenant_id == tenant_hint,
@@ -242,7 +346,8 @@ async def http_exception_handler(
                 "code": f"HTTP_{exc.status_code}",
                 "message": exc.detail,
                 "request_id": request_id,
-            }
+            },
+            "detail": exc.detail,
         },
     )
 
@@ -289,6 +394,15 @@ app.include_router(auth_router, prefix="/v1/auth")
 
 # Mount API key management endpoints at /v1/api-keys
 app.include_router(api_keys_router, prefix="/v1")
+
+# Mount document management endpoints at /v1/documents
+app.include_router(documents_router, prefix="/v1")
+
+# Mount user management endpoints at /v1/users
+app.include_router(users_router, prefix="/v1")
+
+# Mount platform admin tenant management at /v1/admin/tenants
+app.include_router(admin_tenants_router, prefix="/v1")
 
 
 @app.get("/")

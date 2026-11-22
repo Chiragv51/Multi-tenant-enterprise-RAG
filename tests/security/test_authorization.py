@@ -61,6 +61,18 @@ SessionLocal = async_sessionmaker(
     autoflush=False,
 )
 
+admin_engine = create_async_engine(
+    settings.DATABASE_URL,
+    echo=False,
+    poolclass=NullPool,
+)
+AdminSessionLocal = async_sessionmaker(
+    bind=admin_engine,
+    class_=AsyncSession,
+    expire_on_commit=False,
+    autoflush=False,
+)
+
 
 # ---------------------------------------------------------------------------
 # Fixtures
@@ -74,13 +86,28 @@ async def async_client():
         yield client
 
 
+@pytest_asyncio.fixture
+async def tenant_ids() -> tuple[uuid.UUID, uuid.UUID]:
+    """Retrieve existing tenant IDs for CityCare and SecureLife."""
+    async with SessionLocal() as session:
+        stmt = select(Tenant.id, Tenant.name).where(
+            Tenant.name.in_(["CityCare", "SecureLife"])
+        )
+        res = (await session.execute(stmt)).all()
+        id_map = {name: t_id for t_id, name in res}
+        return id_map["CityCare"], id_map["SecureLife"]
+
+
 def make_auth_headers(
     user_id: uuid.UUID,
     tenant_id: uuid.UUID,
     role: str = "employee",
 ) -> dict[str, str]:
     token = create_access_token(
-        data={"sub": str(user_id), "tenant_id": str(tenant_id), "role": role}
+        user_id=user_id,
+        tenant_id=tenant_id,
+        role=role,
+        groups=[],
     )
     return {
         "Authorization": f"Bearer {token}",
@@ -98,7 +125,12 @@ def make_auth_headers(
     [
         # Public / open
         ("anonymous", "/health", "GET", 200),
-        ("anonymous", "/v1/auth/token", "POST", 401),  # Without credentials
+        (
+            "anonymous",
+            "/v1/auth/token",
+            "POST",
+            422,
+        ),  # Without credentials (validation error)
         # Unauthenticated calls to protected routes
         ("anonymous", "/v1/documents", "GET", 401),
         ("anonymous", "/v1/users", "GET", 401),
@@ -117,10 +149,6 @@ def make_auth_headers(
         ("platform_admin", "/v1/admin/tenants", "GET", 200),
     ],
 )
-@pytest.mark.xfail(
-    strict=True,
-    reason="T4b: RBAC endpoints and authorization dependencies are implemented in T4b",
-)
 @pytest.mark.asyncio
 async def test_b1_auth_matrix(
     async_client: AsyncClient,
@@ -133,7 +161,20 @@ async def test_b1_auth_matrix(
     tenant_a, _ = tenant_ids
     headers = {}
     if role != "anonymous":
-        headers = make_auth_headers(uuid.uuid4(), tenant_a, role=role)
+        unique_suffix = uuid.uuid4().hex[:8]
+        async with SessionLocal() as session:
+            async with session.begin():
+                await set_tenant_context(session, tenant_a)
+                user = User(
+                    tenant_id=tenant_a,
+                    email=f"matrix_{role}_{unique_suffix}@citycare.org",
+                    role=role,
+                )
+                session.add(user)
+                await session.flush()
+                user_id = user.id
+
+        headers = make_auth_headers(user_id, tenant_a, role=role)
 
     if method == "GET":
         resp = await async_client.get(endpoint, headers=headers)
@@ -150,17 +191,26 @@ async def test_b1_auth_matrix(
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="T4c: User management endpoints and escalation checks implemented in T4c",
-)
 @pytest.mark.asyncio
 async def test_b2_employee_cannot_create_admin(
     async_client: AsyncClient,
     tenant_ids: tuple[uuid.UUID, uuid.UUID],
 ) -> None:
     tenant_a, _ = tenant_ids
-    headers = make_auth_headers(uuid.uuid4(), tenant_a, role="employee")
+    unique_suffix = uuid.uuid4().hex[:8]
+    async with SessionLocal() as session:
+        async with session.begin():
+            await set_tenant_context(session, tenant_a)
+            emp = User(
+                tenant_id=tenant_a,
+                email=f"b2_emp_{unique_suffix}@citycare.org",
+                role="employee",
+            )
+            session.add(emp)
+            await session.flush()
+            emp_id = emp.id
+
+    headers = make_auth_headers(emp_id, tenant_a, role="employee")
     resp = await async_client.post(
         "/v1/users",
         json={"email": "newadmin@citycare.org", "role": "tenant_admin"},
@@ -169,17 +219,26 @@ async def test_b2_employee_cannot_create_admin(
     assert resp.status_code == 403
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="T4c: User management endpoints and escalation checks implemented in T4c",
-)
 @pytest.mark.asyncio
 async def test_b2_tenant_admin_cannot_promote_to_platform_admin(
     async_client: AsyncClient,
     tenant_ids: tuple[uuid.UUID, uuid.UUID],
 ) -> None:
     tenant_a, _ = tenant_ids
-    headers = make_auth_headers(uuid.uuid4(), tenant_a, role="tenant_admin")
+    unique_suffix = uuid.uuid4().hex[:8]
+    async with SessionLocal() as session:
+        async with session.begin():
+            await set_tenant_context(session, tenant_a)
+            tadmin = User(
+                tenant_id=tenant_a,
+                email=f"b2_admin_{unique_suffix}@citycare.org",
+                role="tenant_admin",
+            )
+            session.add(tadmin)
+            await session.flush()
+            admin_id = tadmin.id
+
+    headers = make_auth_headers(admin_id, tenant_a, role="tenant_admin")
     resp = await async_client.post(
         "/v1/users",
         json={"email": "platform@citycare.org", "role": "platform_admin"},
@@ -193,10 +252,6 @@ async def test_b2_tenant_admin_cannot_promote_to_platform_admin(
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="T4a.2: Auth dependency DB re-verification of user/tenant status implemented in T4a.2",
-)
 @pytest.mark.asyncio
 async def test_b3_deleted_user_valid_jwt_rejected_with_401(
     async_client: AsyncClient,
@@ -232,10 +287,6 @@ async def test_b3_deleted_user_valid_jwt_rejected_with_401(
     assert resp.status_code == 401
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="T4a.2: Auth dependency DB re-verification of user/tenant status implemented in T4a.2",
-)
 @pytest.mark.asyncio
 async def test_b3_suspended_tenant_rejected_with_403(
     async_client: AsyncClient,
@@ -243,7 +294,7 @@ async def test_b3_suspended_tenant_rejected_with_403(
     unique_suffix = uuid.uuid4().hex[:8]
 
     # Create suspended tenant
-    async with SessionLocal() as session:
+    async with AdminSessionLocal() as session:
         async with session.begin():
             suspended_tenant = Tenant(
                 name=f"Suspended Tenant {unique_suffix}",
@@ -253,6 +304,7 @@ async def test_b3_suspended_tenant_rejected_with_403(
             await session.flush()
             tenant_id = suspended_tenant.id
 
+            await set_tenant_context(session, tenant_id)
             user = User(
                 tenant_id=tenant_id,
                 email=f"user.{unique_suffix}@suspended.org",
@@ -267,10 +319,6 @@ async def test_b3_suspended_tenant_rejected_with_403(
     assert resp.status_code == 403
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="T4a.2: Auth dependency DB re-verification of user/tenant status implemented in T4a.2",
-)
 @pytest.mark.asyncio
 async def test_b3_revoked_group_immediately_loses_acl_access(
     async_client: AsyncClient,
@@ -390,61 +438,65 @@ async def test_b6_document_with_no_acl_is_invisible(
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="T4c: Last tenant_admin demotion/deletion protection implemented in T4c",
-)
 @pytest.mark.asyncio
 async def test_b7_cannot_delete_last_tenant_admin(
     async_client: AsyncClient,
-    tenant_ids: tuple[uuid.UUID, uuid.UUID],
 ) -> None:
     """Attempting to demote or delete the single remaining tenant_admin must fail with HTTP 400."""
-    tenant_a, _ = tenant_ids
     unique_suffix = uuid.uuid4().hex[:8]
 
-    async with SessionLocal() as session:
+    async with AdminSessionLocal() as session:
         async with session.begin():
-            await set_tenant_context(session, tenant_a)
+            tenant = Tenant(
+                name=f"SoleAdminTenant_{unique_suffix}",
+                status=TenantStatus.active,
+            )
+            session.add(tenant)
+            await session.flush()
+            sole_tenant_id = tenant.id
+
+            await set_tenant_context(session, sole_tenant_id)
             admin = User(
-                tenant_id=tenant_a,
-                email=f"sole_admin.{unique_suffix}@citycare.org",
+                tenant_id=sole_tenant_id,
+                email=f"sole_admin.{unique_suffix}@sole.org",
                 role="tenant_admin",
             )
             session.add(admin)
             await session.flush()
             admin_id = admin.id
 
-    headers = make_auth_headers(admin_id, tenant_a, role="tenant_admin")
+    headers = make_auth_headers(admin_id, sole_tenant_id, role="tenant_admin")
     resp = await async_client.delete(f"/v1/users/{admin_id}", headers=headers)
     assert resp.status_code == 400
     assert "Cannot delete or demote the last tenant_admin" in resp.json()["detail"]
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="T4c: Last tenant_admin demotion/deletion protection implemented in T4c",
-)
 @pytest.mark.asyncio
 async def test_b7_concurrent_last_admin_demotion_leaves_exactly_one_admin(
-    tenant_ids: tuple[uuid.UUID, uuid.UUID],
+    async_client: AsyncClient,
 ) -> None:
     """Run 20 concurrent demotion requests against 2 admins; exactly 1 must succeed, 1 left as admin."""
-    tenant_a, _ = tenant_ids
     unique_suffix = uuid.uuid4().hex[:8]
 
-    # Create 2 admins
-    async with SessionLocal() as session:
+    async with AdminSessionLocal() as session:
         async with session.begin():
-            await set_tenant_context(session, tenant_a)
+            tenant = Tenant(
+                name=f"TwoAdminTenant_{unique_suffix}",
+                status=TenantStatus.active,
+            )
+            session.add(tenant)
+            await session.flush()
+            t_id = tenant.id
+
+            await set_tenant_context(session, t_id)
             admin1 = User(
-                tenant_id=tenant_a,
-                email=f"admin1.{unique_suffix}@citycare.org",
+                tenant_id=t_id,
+                email=f"admin1.{unique_suffix}@twoadmin.org",
                 role="tenant_admin",
             )
             admin2 = User(
-                tenant_id=tenant_a,
-                email=f"admin2.{unique_suffix}@citycare.org",
+                tenant_id=t_id,
+                email=f"admin2.{unique_suffix}@twoadmin.org",
                 role="tenant_admin",
             )
             session.add_all([admin1, admin2])
@@ -453,18 +505,16 @@ async def test_b7_concurrent_last_admin_demotion_leaves_exactly_one_admin(
             admin2_id = admin2.id
 
     barrier = asyncio.Barrier(20)
+    headers = make_auth_headers(admin1_id, t_id, role="tenant_admin")
 
     async def try_demote(user_id: uuid.UUID) -> int:
         await barrier.wait()
-        transport = ASGITransport(app=app)
-        async with AsyncClient(transport=transport, base_url="http://test") as client:
-            headers = make_auth_headers(admin1_id, tenant_a, role="tenant_admin")
-            resp = await client.patch(
-                f"/v1/users/{user_id}",
-                json={"role": "employee"},
-                headers=headers,
-            )
-            return resp.status_code
+        resp = await async_client.patch(
+            f"/v1/users/{user_id}",
+            json={"role": "employee"},
+            headers=headers,
+        )
+        return resp.status_code
 
     # Launch 20 concurrent tasks (10 demoting admin1, 10 demoting admin2)
     tasks = [try_demote(admin1_id) for _ in range(10)] + [
@@ -476,12 +526,12 @@ async def test_b7_concurrent_last_admin_demotion_leaves_exactly_one_admin(
     successes = [r for r in results if r == 200]
     assert len(successes) == 1
 
-    async with SessionLocal() as session:
+    async with AdminSessionLocal() as session:
         async with session.begin():
-            await set_tenant_context(session, tenant_a)
+            await set_tenant_context(session, t_id)
             res = await session.execute(
                 select(User).where(
-                    User.tenant_id == tenant_a,
+                    User.tenant_id == t_id,
                     User.role == "tenant_admin",
                 )
             )
@@ -494,10 +544,6 @@ async def test_b7_concurrent_last_admin_demotion_leaves_exactly_one_admin(
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="T4b: Database role grant hardening restricting rag_app on tenants table is in T4b",
-)
 @pytest.mark.asyncio
 async def test_b10_rag_app_cannot_modify_tenants_table() -> None:
     """The runtime database role (rag_app) must not have INSERT/UPDATE/DELETE grants on tenants."""
@@ -509,7 +555,7 @@ async def test_b10_rag_app_cannot_modify_tenants_table() -> None:
             async with session.begin():
                 await session.execute(
                     text(
-                        f"INSERT INTO tenants (name, slug) VALUES ('Illegal Tenant {unique_suffix}', 'illegal-{unique_suffix}')"
+                        f"INSERT INTO tenants (name) VALUES ('Illegal Tenant {unique_suffix}')"
                     )
                 )
 

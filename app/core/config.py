@@ -76,6 +76,13 @@ class Settings(BaseSettings):
         "postgresql+asyncpg://rag_app:rag_app_password@localhost:5433/rag_enterprise_db"
     )
 
+    # PostgreSQL - Platform Admin Role (NOSUPERUSER, NOBYPASSRLS, restricted to tenant records)
+    POSTGRES_PLATFORM_USER: str = "rag_platform_admin"
+    POSTGRES_PLATFORM_PASSWORD: str = "rag_platform_password"
+    PLATFORM_DATABASE_URL: str = (
+        "postgresql+asyncpg://rag_platform_admin:rag_platform_password@localhost:5433/rag_enterprise_db"
+    )
+
     # Redis
     REDIS_HOST: str = "localhost"
     REDIS_PORT: int = 6379

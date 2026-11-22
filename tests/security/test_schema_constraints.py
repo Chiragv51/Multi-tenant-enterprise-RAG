@@ -46,7 +46,7 @@ from app.db.session import set_tenant_context
 settings = get_settings()
 
 engine = create_async_engine(
-    settings.APP_DATABASE_URL,
+    settings.DATABASE_URL,
     echo=False,
     poolclass=NullPool,
 )

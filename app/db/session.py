@@ -20,10 +20,25 @@ engine = create_async_engine(
     settings.APP_DATABASE_URL,
     echo=settings.DEBUG,
     pool_pre_ping=True,
+    pool_size=30,
+    max_overflow=30,
 )
 
 AsyncSessionLocal = async_sessionmaker(
     bind=engine,
+    class_=AsyncSession,
+    expire_on_commit=False,
+    autoflush=False,
+)
+
+platform_engine = create_async_engine(
+    settings.PLATFORM_DATABASE_URL,
+    echo=settings.DEBUG,
+    pool_pre_ping=True,
+)
+
+AsyncPlatformSessionLocal = async_sessionmaker(
+    bind=platform_engine,
     class_=AsyncSession,
     expire_on_commit=False,
     autoflush=False,
@@ -63,9 +78,14 @@ async def set_tenant_context(
 
 
 async def get_db() -> AsyncGenerator[AsyncSession, None]:
-    """Provide an async database session for a request without tenant context."""
+    """Provide an async database session for a request without tenant context.
+
+    Opens an explicit transaction that commits upon completion or rolls back on exception,
+    ensuring that any tenant context set during pre-authentication checks is cleanly discarded.
+    """
     async with AsyncSessionLocal() as session:
-        yield session
+        async with session.begin():
+            yield session
 
 
 async def get_current_tenant_db(
@@ -92,6 +112,31 @@ async def get_current_tenant_db(
             yield session
 
 
+async def get_platform_admin_db(
+    request: Request,
+) -> AsyncGenerator[AsyncSession, None]:
+    """Provide a database session for platform administration operations.
+
+    Restricted strictly to authenticated platform administrators.
+    Connects as `rag_platform_admin` (NOSUPERUSER, NOBYPASSRLS), which has least-privilege
+    access strictly to reading and modifying the `tenants` table. It has zero access
+    to documents, chunks, document_acl, or ingestion jobs.
+    """
+    tenant_context: TenantContext | None = getattr(
+        request.state, "tenant_context", None
+    )
+    if not tenant_context or tenant_context.role != "platform_admin":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Platform admin privileges required.",
+        )
+
+    async with AsyncPlatformSessionLocal() as session:
+        async with session.begin():
+            yield session
+
+
 async def close_db() -> None:
     """Dispose the database connection pool during application shutdown."""
     await engine.dispose()
+    await platform_engine.dispose()

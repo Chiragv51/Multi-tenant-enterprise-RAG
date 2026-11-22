@@ -27,7 +27,7 @@ from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select
 
 from app.core.security import create_access_token, generate_api_key
-from app.db.models import APIKey, Tenant
+from app.db.models import APIKey, Tenant, User
 from app.db.session import AsyncSessionLocal, set_tenant_context
 from app.main import app
 
@@ -45,11 +45,24 @@ async def tenant_ids() -> tuple[uuid.UUID, uuid.UUID]:
 
 
 @pytest.fixture
-def admin_token_tenant_a(tenant_ids: tuple[uuid.UUID, uuid.UUID]) -> str:
-    """JWT token for Tenant A tenant_admin."""
+async def admin_token_tenant_a(tenant_ids: tuple[uuid.UUID, uuid.UUID]) -> str:
+    """JWT token for Tenant A tenant_admin backed by a real user record."""
     tenant_a, _ = tenant_ids
+    unique_suffix = uuid.uuid4().hex[:8]
+    async with AsyncSessionLocal() as session:
+        async with session.begin():
+            await set_tenant_context(session, tenant_a)
+            user = User(
+                tenant_id=tenant_a,
+                email=f"admin_a_{unique_suffix}@citycare.org",
+                role="tenant_admin",
+            )
+            session.add(user)
+            await session.flush()
+            user_id = user.id
+
     return create_access_token(
-        user_id=uuid.uuid4(),
+        user_id=user_id,
         tenant_id=tenant_a,
         role="tenant_admin",
         groups=["Admins"],
@@ -57,11 +70,24 @@ def admin_token_tenant_a(tenant_ids: tuple[uuid.UUID, uuid.UUID]) -> str:
 
 
 @pytest.fixture
-def employee_token_tenant_a(tenant_ids: tuple[uuid.UUID, uuid.UUID]) -> str:
-    """JWT token for Tenant A employee."""
+async def employee_token_tenant_a(tenant_ids: tuple[uuid.UUID, uuid.UUID]) -> str:
+    """JWT token for Tenant A employee backed by a real user record."""
     tenant_a, _ = tenant_ids
+    unique_suffix = uuid.uuid4().hex[:8]
+    async with AsyncSessionLocal() as session:
+        async with session.begin():
+            await set_tenant_context(session, tenant_a)
+            user = User(
+                tenant_id=tenant_a,
+                email=f"emp_a_{unique_suffix}@citycare.org",
+                role="employee",
+            )
+            session.add(user)
+            await session.flush()
+            user_id = user.id
+
     return create_access_token(
-        user_id=uuid.uuid4(),
+        user_id=user_id,
         tenant_id=tenant_a,
         role="employee",
         groups=["Staff"],
@@ -69,11 +95,24 @@ def employee_token_tenant_a(tenant_ids: tuple[uuid.UUID, uuid.UUID]) -> str:
 
 
 @pytest.fixture
-def admin_token_tenant_b(tenant_ids: tuple[uuid.UUID, uuid.UUID]) -> str:
-    """JWT token for Tenant B tenant_admin."""
+async def admin_token_tenant_b(tenant_ids: tuple[uuid.UUID, uuid.UUID]) -> str:
+    """JWT token for Tenant B tenant_admin backed by a real user record."""
     _, tenant_b = tenant_ids
+    unique_suffix = uuid.uuid4().hex[:8]
+    async with AsyncSessionLocal() as session:
+        async with session.begin():
+            await set_tenant_context(session, tenant_b)
+            user = User(
+                tenant_id=tenant_b,
+                email=f"admin_b_{unique_suffix}@securelife.org",
+                role="tenant_admin",
+            )
+            session.add(user)
+            await session.flush()
+            user_id = user.id
+
     return create_access_token(
-        user_id=uuid.uuid4(),
+        user_id=user_id,
         tenant_id=tenant_b,
         role="tenant_admin",
         groups=["Admins"],
@@ -81,11 +120,24 @@ def admin_token_tenant_b(tenant_ids: tuple[uuid.UUID, uuid.UUID]) -> str:
 
 
 @pytest.fixture
-def platform_admin_token(tenant_ids: tuple[uuid.UUID, uuid.UUID]) -> str:
-    """JWT token for platform_admin attempting tenant operations."""
+async def platform_admin_token(tenant_ids: tuple[uuid.UUID, uuid.UUID]) -> str:
+    """JWT token for platform_admin attempting tenant operations backed by a real user record."""
     tenant_a, _ = tenant_ids
+    unique_suffix = uuid.uuid4().hex[:8]
+    async with AsyncSessionLocal() as session:
+        async with session.begin():
+            await set_tenant_context(session, tenant_a)
+            user = User(
+                tenant_id=tenant_a,
+                email=f"plat_{unique_suffix}@citycare.org",
+                role="platform_admin",
+            )
+            session.add(user)
+            await session.flush()
+            user_id = user.id
+
     return create_access_token(
-        user_id=uuid.uuid4(),
+        user_id=user_id,
         tenant_id=tenant_a,
         role="platform_admin",
         groups=["Superusers"],

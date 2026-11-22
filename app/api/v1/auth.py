@@ -18,7 +18,7 @@ import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, EmailStr, Field, field_validator
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.concurrency import run_in_threadpool
 
@@ -29,7 +29,7 @@ from app.core.security import (
     map_db_role_to_jwt_role,
     verify_password,
 )
-from app.db.models import Group, Tenant, User, UserGroup
+from app.db.models import Group, Tenant, TenantStatus, User, UserGroup
 from app.db.session import get_db, set_tenant_context
 
 logger = logging.getLogger("auth")
@@ -84,19 +84,24 @@ async def login_for_access_token(
     """Authenticate email/password for a given tenant hint and issue a signed JWT."""
     # 1. Lookup tenant (unscoped query on tenants table which has no RLS)
     tenant_hint = credentials.tenant.strip()
+    clean_tenant_name = tenant_hint.lower()
     tenant_stmt = select(Tenant)
     try:
         tenant_uuid = uuid.UUID(tenant_hint)
         tenant_stmt = tenant_stmt.where(
-            (Tenant.id == tenant_uuid) | (Tenant.name == tenant_hint)
+            (Tenant.id == tenant_uuid)
+            | (func.lower(func.btrim(Tenant.name)) == clean_tenant_name)
         )
     except ValueError:
-        tenant_stmt = tenant_stmt.where(Tenant.name == tenant_hint)
+        tenant_stmt = tenant_stmt.where(
+            func.lower(func.btrim(Tenant.name)) == clean_tenant_name
+        )
 
     res = await session.execute(tenant_stmt)
     tenant = res.scalar_one_or_none()
 
-    if not tenant:
+    # Reject if tenant does not exist or is not active (suspended, deletion_pending, deleted)
+    if not tenant or tenant.status != TenantStatus.active:
         # Offload dummy verification in threadpool to prevent timing-based enumeration
         await run_in_threadpool(
             verify_password, credentials.password, DUMMY_BCRYPT_HASH
@@ -109,11 +114,11 @@ async def login_for_access_token(
     # 2. Scope the transaction to the candidate tenant so RLS allows reading user
     await set_tenant_context(session, tenant.id)
 
-    # 3. Lookup user within that specific tenant
+    # 3. Lookup user within that specific tenant using canonical normalized_email
     clean_email = credentials.email.strip().lower()
     user_stmt = select(User).where(
         User.tenant_id == tenant.id,
-        User.email == clean_email,
+        User.normalized_email == clean_email,
     )
     user_res = await session.execute(user_stmt)
     user = user_res.scalar_one_or_none()

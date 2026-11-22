@@ -64,10 +64,8 @@ class Chunk(Base):
         server_default=text("gen_random_uuid()"),
     )
 
-    # Tenant isolation
-    tenant_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), nullable=False, index=True
-    )
+    # Tenant isolation (covered by composite index ix_chunks_tenant_document)
+    tenant_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
 
     document_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
 

@@ -24,7 +24,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 
 from app.core.config import get_settings
 from app.db.models import Tenant, User
-from app.db.session import set_tenant_context
+from app.db.session import AsyncSessionLocal, set_tenant_context
 
 settings = get_settings()
 
@@ -180,6 +180,81 @@ async def test_concurrent_tenant_queries_isolated(
         t_other = tenant_b if i % 2 == 0 else tenant_a
         tasks.append(execute_tenant_query(t_target, t_other))
 
+    results = await asyncio.gather(*tasks, return_exceptions=True)
+    for res in results:
+        if isinstance(res, Exception):
+            raise res
+
+
+@pytest.mark.asyncio
+async def test_fifty_concurrent_requests_pool_isolation_and_no_context(
+    tenant_ids: tuple[uuid.UUID, uuid.UUID],
+) -> None:
+    """Verify 50 concurrent tasks against the application connection pool maintain strict RLS isolation.
+
+    Exercises:
+    - 20 tasks querying Tenant A.
+    - 20 tasks querying Tenant B.
+    - 10 tasks querying with No Context.
+    All synchronized via asyncio.Barrier(50) so they execute simultaneously.
+    Verifies zero cross-tenant contamination, no context persistence across recycled connections,
+    and fail-closed behavior (0 rows) for no-context tasks.
+    """
+    tenant_a, tenant_b = tenant_ids
+    barrier = asyncio.Barrier(50)
+
+    async def worker(task_idx: int) -> None:
+        # Synchronize all 50 tasks to launch queries concurrently
+        await barrier.wait()
+
+        # Group assignment:
+        # 0..19: Tenant A
+        # 20..39: Tenant B
+        # 40..49: No Context
+        if task_idx < 20:
+            target_tenant = tenant_a
+            other_tenant = tenant_b
+            mode = "tenant_a"
+        elif task_idx < 40:
+            target_tenant = tenant_b
+            other_tenant = tenant_a
+            mode = "tenant_b"
+        else:
+            target_tenant = None
+            other_tenant = None
+            mode = "no_context"
+
+        # Execute query within explicit transaction
+        async with AsyncSessionLocal() as session:
+            async with session.begin():
+                if target_tenant is not None:
+                    await set_tenant_context(session, target_tenant)
+
+                users = (await session.scalars(select(User))).all()
+
+                if mode == "no_context":
+                    assert (
+                        len(users) == 0
+                    ), f"Task {task_idx} expected 0 rows under no-context, got {len(users)}"
+                else:
+                    assert (
+                        len(users) > 0
+                    ), f"Task {task_idx} expected >0 rows for {mode}, got 0"
+                    assert all(
+                        u.tenant_id == target_tenant for u in users
+                    ), f"Task {task_idx} returned users outside target tenant {target_tenant}"
+                    assert not any(
+                        u.tenant_id == other_tenant for u in users
+                    ), f"Task {task_idx} leaked records from other tenant {other_tenant}"
+
+            # Post-transaction check on same session: verify context did not leak after commit
+            async with session.begin():
+                post_users = (await session.scalars(select(User))).all()
+                assert (
+                    len(post_users) == 0
+                ), f"Task {task_idx} leaked tenant context into subsequent transaction"
+
+    tasks = [worker(i) for i in range(50)]
     results = await asyncio.gather(*tasks, return_exceptions=True)
     for res in results:
         if isinstance(res, Exception):
