@@ -1,20 +1,25 @@
+import logging
 import re
+import time
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request, status
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from sqlalchemy import select
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.routing import Match
 
 from app.api.v1.admin_tenants import router as admin_tenants_router
 from app.api.v1.api_keys import router as api_keys_router
+from app.api.v1.ask import router as ask_router
 from app.api.v1.auth import router as auth_router
 from app.api.v1.documents import router as documents_router
 from app.api.v1.health import router as health_router
+from app.api.v1.retrieval import router as retrieval_router
+from app.api.v1.usage import router as usage_router
 from app.api.v1.users import router as users_router
 from app.core.config import get_settings
 from app.core.security import (
@@ -26,6 +31,11 @@ from app.core.security import (
 from app.core.tenant import TenantContext
 from app.db.models import APIKey, Group, Tenant, TenantStatus, User, UserGroup
 from app.db.session import AsyncSessionLocal, close_db, set_tenant_context
+from app.observability.metrics import (
+    HTTP_REQUEST_DURATION_SECONDS,
+    HTTP_REQUESTS_TOTAL,
+    render_prometheus_metrics,
+)
 
 settings = get_settings()
 
@@ -34,6 +44,7 @@ PUBLIC_PATHS: frozenset[str] = frozenset(
         "/health",
         "/v1/health",
         "/v1/auth/token",
+        "/metrics",
     }
 )
 
@@ -397,6 +408,50 @@ app.include_router(api_keys_router, prefix="/v1")
 
 # Mount document management endpoints at /v1/documents
 app.include_router(documents_router, prefix="/v1")
+
+# Mount retrieval and search endpoints at /v1/retrieval and /v1/search
+app.include_router(retrieval_router, prefix="/v1")
+
+# Mount Q&A SSE streaming endpoint at /v1/ask
+app.include_router(ask_router, prefix="/v1")
+
+# Mount tenant usage reporting endpoint at /v1/usage
+app.include_router(usage_router, prefix="/v1")
+
+
+@app.middleware("http")
+async def observability_and_correlation_middleware(request: Request, call_next):
+    """Attach X-Request-ID, record Prometheus HTTP metrics, and log request metadata."""
+    request_id = request.headers.get("X-Request-ID") or str(uuid.uuid4())
+    request.state.request_id = request_id
+    start = time.perf_counter()
+    response = await call_next(request)
+    duration = time.perf_counter() - start
+    path = request.url.path
+    HTTP_REQUESTS_TOTAL.labels(
+        method=request.method, path=path, status=str(response.status_code)
+    ).inc()
+    HTTP_REQUEST_DURATION_SECONDS.labels(method=request.method, path=path).observe(
+        duration
+    )
+    response.headers.setdefault("X-Request-ID", request_id)
+    logging.getLogger("api.access").info(
+        "http_request",
+        extra={
+            "request_id": request_id,
+            "status_code": response.status_code,
+            "duration_ms": round(duration * 1000, 2),
+        },
+    )
+    return response
+
+
+@app.get("/metrics", tags=["Observability"], include_in_schema=False)
+async def prometheus_metrics():
+    """Expose Prometheus metrics for scraping."""
+    payload, content_type = render_prometheus_metrics()
+    return Response(content=payload, media_type=content_type)
+
 
 # Mount user management endpoints at /v1/users
 app.include_router(users_router, prefix="/v1")

@@ -98,8 +98,21 @@ class Settings(BaseSettings):
 
     # Model settings
     DEFAULT_EMBEDDING_MODEL: str = "BAAI/bge-small-en-v1.5"
+    RERANKER_MODE: str = "lexical"  # "lexical" | "cross_encoder"
+    RERANKER_MODEL: str = "BAAI/bge-reranker-base"
     LLM_PROVIDER: str = "openai"
+    LLM_MODEL: str = "gpt-4o-mini"
+    LLM_BASE_URL: str = "https://api.openai.com/v1"
     LLM_API_KEY: str = ""
+    LLM_TEMPERATURE: float = 0.1
+    LLM_TIMEOUT_SECONDS: float = 30.0
+    LLM_MAX_RETRIES: int = 3
+
+    # Cache & Rate Limiting (T16, T17)
+    QUERY_CACHE_TTL_SECONDS: int = 300
+    QUERY_CACHE_ENABLED: bool = True
+    RATE_LIMIT_TENANT_PER_MIN: int = 60
+    RATE_LIMIT_USER_PER_MIN: int = 10
 
     model_config = SettingsConfigDict(
         env_file=".env",
