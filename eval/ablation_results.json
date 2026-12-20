@@ -1,0 +1,42 @@
+[
+  {
+    "setup": "Vector only",
+    "recall_at_5": 0.4524,
+    "mrr": 0.2167,
+    "abstention_and_acl_accuracy": 1.0,
+    "p95_latency_ms": 33.77,
+    "cost_per_query_usd": 0.0,
+    "answerable_questions": 42,
+    "abstain_and_trap_questions": 18
+  },
+  {
+    "setup": "+ Full-text hybrid (RRF)",
+    "recall_at_5": 0.8571,
+    "mrr": 0.5183,
+    "abstention_and_acl_accuracy": 1.0,
+    "p95_latency_ms": 50.46,
+    "cost_per_query_usd": 0.0,
+    "answerable_questions": 42,
+    "abstain_and_trap_questions": 18
+  },
+  {
+    "setup": "+ Reranker",
+    "recall_at_5": 0.9286,
+    "mrr": 0.6754,
+    "abstention_and_acl_accuracy": 1.0,
+    "p95_latency_ms": 33.19,
+    "cost_per_query_usd": 0.0,
+    "answerable_questions": 42,
+    "abstain_and_trap_questions": 18
+  },
+  {
+    "setup": "+ Heading-aware chunking",
+    "recall_at_5": 0.9762,
+    "mrr": 0.6389,
+    "abstention_and_acl_accuracy": 1.0,
+    "p95_latency_ms": 39.93,
+    "cost_per_query_usd": 0.0,
+    "answerable_questions": 42,
+    "abstain_and_trap_questions": 18
+  }
+]

@@ -1,0 +1,62 @@
+{
+  "title": "Multi-Tenant Enterprise RAG Platform",
+  "schemaVersion": 38,
+  "version": 1,
+  "panels": [
+    {
+      "id": 1,
+      "title": "HTTP Request Rate",
+      "type": "timeseries",
+      "targets": [
+        {
+          "expr": "sum(rate(rag_http_requests_total[1m])) by (path, status)",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "title": "API p95 Latency (seconds)",
+      "type": "timeseries",
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.95, sum(rate(rag_http_request_duration_seconds_bucket[5m])) by (le, path))",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "title": "Retrieval p95 Latency (seconds)",
+      "type": "timeseries",
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.95, sum(rate(rag_retrieval_duration_seconds_bucket[5m])) by (le, mode))",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "title": "Query Cache Hit Ratio",
+      "type": "stat",
+      "targets": [
+        {
+          "expr": "sum(rate(rag_cache_events_total{outcome=\"hit\"}[5m])) / clamp_min(sum(rate(rag_cache_events_total[5m])), 1)",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "title": "Rate Limited Requests",
+      "type": "timeseries",
+      "targets": [
+        {
+          "expr": "sum(rate(rag_rate_limited_total[1m])) by (scope)",
+          "refId": "A"
+        }
+      ]
+    }
+  ]
+}
