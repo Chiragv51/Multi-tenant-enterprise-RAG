@@ -6,6 +6,18 @@ A production-grade, multi-tenant enterprise search and question-answering platfo
 
 ## Architecture & Security Highlights
 
+```mermaid
+flowchart LR
+    C[Client] --> API[FastAPI + Auth + Rate Limit + Correlation ID]
+    API -->|/v1/ask| Cache[Redis Tenant-Isolated Query Cache]
+    Cache -->|Miss| Ret[Hybrid Retrieval: pgvector + tsvector RRF + Reranker]
+    Ret -->|ACL EXISTS + RLS| PG[(PostgreSQL 16 + pgvector)]
+    Ret --> LLM[Prompt Builder + Injection Defense + LLM SSE]
+    API -->|/v1/documents| MinIO[(MinIO Object Storage)]
+    API --> Q[Redis Queue] --> W[Ingestion Worker] --> PG
+    API --> Prom[Prometheus /metrics + JSON Logs]
+```
+
 - **Row-Level Security (RLS) & FORCE RLS:** Every tenant-scoped table enforces strict kernel-level PostgreSQL RLS policies with `FORCE ROW LEVEL SECURITY`.
 - **Database Role Separation:**
   - `rag_user`: Schema owner for Alembic DDL migrations and administrative seeding (isolated from request handling).
@@ -13,6 +25,7 @@ A production-grade, multi-tenant enterprise search and question-answering platfo
   - `rag_platform_admin`: Dedicated least-privilege role (`NOSUPERUSER`, `NOBYPASSRLS`) restricted solely to tenant lifecycle management.
 - **Fail-Closed Access Control:** Zero-tenant-context queries return 0 rows. Documents without explicit ACLs are completely invisible to search and retrieval.
 - **Transaction-Local Isolation:** Tenant context is set per transaction via `SELECT set_config('app.tenant_id', :tenant_id, true)`, preventing connection pool leakage.
+- **Tenant-Isolated Cache & Rate Limiting:** Redis query cache keys include `tenant_id`, `user_id`, and a per-tenant invalidation epoch; token-bucket rate limiting enforces per-tenant and per-user quotas.
 
 ---
 
@@ -109,6 +122,38 @@ uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
 - **Interactive API Documentation (Swagger):** `http://localhost:8000/docs`
 - **Alternative Documentation (ReDoc):** `http://localhost:8000/redoc`
 - **Health Check Endpoint:** `http://localhost:8000/health`
+- **Prometheus Metrics Endpoint:** `http://localhost:8000/metrics`
+
+Start the background ingestion worker:
+```bash
+python -m app.ingestion.worker
+```
+
+### Key API Endpoints (`/v1`)
+
+| Endpoint | Role | Purpose |
+| --- | --- | --- |
+| `POST /v1/auth/token` | Any | Issue tenant-scoped JWT |
+| `POST /v1/admin/tenants` | Platform Admin | Onboard / manage tenants |
+| `POST /v1/users`, `POST /v1/users/groups` | Tenant Admin | Manage tenant users and groups |
+| `POST /v1/documents`, `PUT /v1/documents/{id}`, `DELETE /v1/documents/{id}` | Tenant Admin | Upload, version, and delete documents with ACLs |
+| `PUT /v1/documents/{id}/acl` | Tenant Admin | Update document ACLs (invalidates tenant cache) |
+| `POST /v1/search` | Employee / Admin | ACL-enforced vector, full-text, or hybrid + reranked search |
+| `POST /v1/ask` | Employee / Admin | Grounded RAG Q&A with citations, abstention, and SSE streaming |
+| `GET /v1/usage` | Tenant Admin | Aggregated token, cost, and latency metrics |
+
+### Evaluation, Benchmark & Demo
+
+```bash
+# Run 210-doc / 60-question RAG ablation study (outputs eval/ablation_results.json)
+python -m eval.run_eval
+
+# Run async concurrency benchmark
+python -m tests.load.benchmark_rag --concurrency 20 --requests 100
+
+# Run end-to-end demo against live API
+python -m scripts.demo_e2e --url http://localhost:8000 --email <email> --password <pw> --tenant-id <uuid>
+```
 
 ---
 
