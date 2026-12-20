@@ -9,7 +9,7 @@ import enum
 import uuid
 from datetime import datetime
 
-from sqlalchemy import Enum, ForeignKeyConstraint, Integer, Text, text
+from sqlalchemy import Enum, ForeignKeyConstraint, Index, Integer, Text, text
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -35,6 +35,9 @@ class IngestionJob(Base):
             ondelete="CASCADE",
             name="fk_ingestion_jobs_document",
         ),
+        Index(
+            "ix_ingestion_jobs_tenant_doc_status", "tenant_id", "document_id", "status"
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(
@@ -53,9 +56,12 @@ class IngestionJob(Base):
     )
     # Number of attempted executions (for retry / dead-letter logic)
     attempts: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
+    # Percentage progress (0 - 100)
+    progress: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
     # Last error message; NULL when job succeeded. Never stores document text (AGENTS.md §3)
     error: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = timestamp_now()
+    updated_at: Mapped[datetime] = timestamp_now()
 
     # Relationships
     document: Mapped["Document"] = relationship(  # noqa: F821

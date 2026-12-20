@@ -383,10 +383,6 @@ async def test_b3_revoked_group_immediately_loses_acl_access(
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="T12: Fail-closed document search/retrieval query with ACL filter is implemented in T12",
-)
 @pytest.mark.asyncio
 async def test_b6_document_with_no_acl_is_invisible(
     tenant_ids: tuple[uuid.UUID, uuid.UUID],

@@ -61,6 +61,30 @@ class DocumentACL(Base):
             "user_id",
             "group_id",
         ),
+        # Partial unique indexes preventing duplicate grants (T11a)
+        Index(
+            "uq_document_acl_tenant",
+            "tenant_id",
+            "document_id",
+            unique=True,
+            postgresql_where=text("principal_type = 'tenant'"),
+        ),
+        Index(
+            "uq_document_acl_user",
+            "tenant_id",
+            "document_id",
+            "user_id",
+            unique=True,
+            postgresql_where=text("principal_type = 'user' AND user_id IS NOT NULL"),
+        ),
+        Index(
+            "uq_document_acl_group",
+            "tenant_id",
+            "document_id",
+            "group_id",
+            unique=True,
+            postgresql_where=text("principal_type = 'group' AND group_id IS NOT NULL"),
+        ),
         # Check constraint: target matches principal_type exactly
         CheckConstraint(
             "(principal_type = 'tenant' AND user_id IS NULL AND group_id IS NULL) OR "
