@@ -18,7 +18,7 @@ import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, EmailStr, Field, field_validator
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.concurrency import run_in_threadpool
 
@@ -82,9 +82,13 @@ async def login_for_access_token(
     session: AsyncSession = Depends(get_db),
 ) -> TokenResponse:
     """Authenticate email/password for a given tenant hint and issue a signed JWT."""
-    # 1. Lookup tenant (unscoped query on tenants table which has no RLS)
+    # 1. Narrowly scoped pre-auth tenant lookup (RLS allows only matching tenant)
     tenant_hint = credentials.tenant.strip()
     clean_tenant_name = tenant_hint.lower()
+    await session.execute(
+        text("SELECT set_config('app.tenant_lookup_hint', :hint, true)"),
+        {"hint": clean_tenant_name},
+    )
     tenant_stmt = select(Tenant)
     try:
         tenant_uuid = uuid.UUID(tenant_hint)
@@ -99,6 +103,7 @@ async def login_for_access_token(
 
     res = await session.execute(tenant_stmt)
     tenant = res.scalar_one_or_none()
+    await session.execute(text("SELECT set_config('app.tenant_lookup_hint', '', true)"))
 
     # Reject if tenant does not exist or is not active (suspended, deletion_pending, deleted)
     if not tenant or tenant.status != TenantStatus.active:

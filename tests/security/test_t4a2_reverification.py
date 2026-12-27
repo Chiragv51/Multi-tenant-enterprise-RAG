@@ -36,6 +36,7 @@ from app.core.config import get_settings
 from app.core.security import create_access_token, generate_api_key
 from app.db.models import APIKey, Group, Tenant, TenantStatus, User, UserGroup
 from app.db.session import (
+    AsyncPlatformSessionLocal,
     AsyncSessionLocal,
     set_tenant_context,
 )
@@ -59,7 +60,7 @@ AsyncAdminSessionLocal = async_sessionmaker(
 @pytest.fixture
 async def tenant_ids() -> tuple[uuid.UUID, uuid.UUID]:
     """Retrieve existing tenant IDs for CityCare and SecureLife."""
-    async with AsyncSessionLocal() as session:
+    async with AsyncPlatformSessionLocal() as session:
         stmt = select(Tenant.id, Tenant.name).where(
             Tenant.name.in_(["CityCare", "SecureLife"])
         )

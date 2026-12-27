@@ -24,7 +24,11 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 
 from app.core.config import get_settings
 from app.db.models import Tenant, User
-from app.db.session import AsyncSessionLocal, set_tenant_context
+from app.db.session import (
+    AsyncPlatformSessionLocal,
+    AsyncSessionLocal,
+    set_tenant_context,
+)
 
 settings = get_settings()
 
@@ -51,7 +55,7 @@ async def pooled_session_factory():
 @pytest.fixture
 async def tenant_ids(pooled_session_factory) -> tuple[uuid.UUID, uuid.UUID]:
     """Retrieve CityCare and SecureLife tenant IDs."""
-    async with pooled_session_factory() as session:
+    async with AsyncPlatformSessionLocal() as session:
         stmt = select(Tenant.id, Tenant.name).where(
             Tenant.name.in_(["CityCare", "SecureLife"])
         )

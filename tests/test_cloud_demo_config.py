@@ -1,6 +1,9 @@
+from configparser import ConfigParser
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from alembic.config import Config as AlembicConfig
+from sqlalchemy.engine import make_url
 
 from app.api.v1.health import readiness_check
 from app.db.session import _asyncpg_engine_config
@@ -68,3 +71,23 @@ async def test_readiness_allows_optional_redis_in_demo_mode():
     assert result.postgres == "ok"
     assert result.redis == "optional_unavailable"
     assert mock_response.status_code == 200
+
+
+def test_alembic_config_preserves_percent_encoded_password():
+    # Encoded password representing characters: @ + % # :
+    raw_url = (
+        "postgresql+asyncpg://postgres.myref:p%40ss%2B%25%23%3A1@"
+        "aws-0-eu-west-1.pooler.supabase.com:5432/postgres?sslmode=require"
+    )
+    clean_url, connect_args = _asyncpg_engine_config(raw_url)
+    assert connect_args == {"ssl": "require"}
+
+    cfg = AlembicConfig()
+    cfg.file_config = ConfigParser()
+    cfg.file_config.add_section("alembic")
+    cfg.set_main_option("sqlalchemy.url", clean_url.replace("%", "%%"))
+
+    resolved = cfg.get_main_option("sqlalchemy.url")
+    assert resolved == clean_url
+    parsed = make_url(resolved)
+    assert parsed.password == "p@ss+%#:1"

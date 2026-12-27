@@ -1,4 +1,5 @@
 import uuid
+from pathlib import Path
 
 import pytest
 from sqlalchemy import text
@@ -25,9 +26,29 @@ def test_demo_mode_rejects_postgres_superuser_in_app_database_url():
 def test_demo_mode_accepts_supabase_pooler_custom_rag_app_role():
     cfg = Settings(
         APP_ENV="demo",
-        APP_DATABASE_URL="postgresql+asyncpg://rag_app.projref:secret@aws-0-us-east-1.pooler.supabase.com:5432/postgres?sslmode=require",
+        APP_DATABASE_URL="postgresql+asyncpg://rag_demo_app.projref:secret@aws-0-us-east-1.pooler.supabase.com:5432/postgres?sslmode=require",
     )
     assert cfg.APP_ENV == "demo"
+
+
+def test_supabase_sql_scripts_avoid_42501_alter_role_and_assert_no_superuser():
+    repo_root = Path(__file__).resolve().parent.parent
+    pre_sql = (repo_root / "infra" / "supabase" / "setup_demo_roles.sql").read_text(
+        encoding="utf-8"
+    )
+    post_sql = (
+        repo_root / "infra" / "supabase" / "post_migration_grants.sql"
+    ).read_text(encoding="utf-8")
+    for sql in (pre_sql, post_sql):
+        code_lines = [
+            ln.strip().upper()
+            for ln in sql.splitlines()
+            if ln.strip() and not ln.strip().startswith("--")
+        ]
+        assert not any(ln.startswith("ALTER ROLE") for ln in code_lines)
+        assert "rolsuper" in sql
+        assert "rolbypassrls" in sql
+        assert "RAISE EXCEPTION" in sql
 
 
 @pytest.mark.asyncio
@@ -160,3 +181,120 @@ async def test_platform_admin_cannot_access_tenant_documents():
         async with AsyncPlatformSessionLocal() as psession:
             async with psession.begin():
                 await psession.execute(text("SELECT count(*) FROM documents"))
+
+
+@pytest.mark.asyncio
+async def test_tenants_table_has_enable_and_force_rls():
+    async with AsyncSessionLocal() as session:
+        row = (
+            await session.execute(
+                text(
+                    "SELECT relrowsecurity, relforcerowsecurity FROM pg_class "
+                    "WHERE relname = 'tenants' AND relnamespace = 'public'::regnamespace"
+                )
+            )
+        ).one()
+        assert row == (True, True)
+
+
+@pytest.mark.asyncio
+async def test_tenants_rls_isolates_scoped_select_and_blocks_runtime_writes():
+    tenant_a = uuid.uuid4()
+    tenant_b = uuid.uuid4()
+
+    async with AsyncPlatformSessionLocal() as psession:
+        async with psession.begin():
+            await psession.execute(
+                text(
+                    "INSERT INTO tenants (id, name, status, is_platform, plan, rate_limit) "
+                    "VALUES (:id, :name, 'active', false, 'free', 60)"
+                ),
+                {"id": tenant_a, "name": f"RlsA-{tenant_a.hex[:8]}"},
+            )
+            await psession.execute(
+                text(
+                    "INSERT INTO tenants (id, name, status, is_platform, plan, rate_limit) "
+                    "VALUES (:id, :name, 'active', false, 'free', 60)"
+                ),
+                {"id": tenant_b, "name": f"RlsB-{tenant_b.hex[:8]}"},
+            )
+            # Platform admin can UPDATE tenant status
+            await psession.execute(
+                text("UPDATE tenants SET plan = 'pro' WHERE id = :id"),
+                {"id": tenant_a},
+            )
+
+    try:
+        # Unset tenant context cannot enumerate tenants (fail-closed: 0 rows)
+        async with AsyncSessionLocal() as session:
+            async with session.begin():
+                unscoped_count = (
+                    await session.execute(
+                        text("SELECT count(*) FROM tenants WHERE id IN (:a, :b)"),
+                        {"a": tenant_a, "b": tenant_b},
+                    )
+                ).scalar_one()
+                assert unscoped_count == 0
+
+        # Narrow pre-auth lookup returns ONLY the intended tenant
+        async with AsyncSessionLocal() as session:
+            async with session.begin():
+                await session.execute(
+                    text("SELECT set_config('app.tenant_lookup_hint', :h, true)"),
+                    {"h": f"rlsa-{tenant_a.hex[:8]}"},
+                )
+                rows = (
+                    (await session.execute(text("SELECT id FROM tenants")))
+                    .scalars()
+                    .all()
+                )
+                assert rows == [tenant_a]
+
+        # Scoped to Tenant A: can see Tenant A, cannot see Tenant B
+        async with AsyncSessionLocal() as session:
+            async with session.begin():
+                await set_tenant_context(session, tenant_a)
+                own_count = (
+                    await session.execute(
+                        text("SELECT count(*) FROM tenants WHERE id = :id"),
+                        {"id": tenant_a},
+                    )
+                ).scalar_one()
+                other_count = (
+                    await session.execute(
+                        text("SELECT count(*) FROM tenants WHERE id = :id"),
+                        {"id": tenant_b},
+                    )
+                ).scalar_one()
+                assert own_count == 1
+                assert other_count == 0
+
+        # rag_app cannot UPDATE or DELETE tenants
+        with pytest.raises(Exception):
+            async with AsyncSessionLocal() as session:
+                async with session.begin():
+                    await set_tenant_context(session, tenant_a)
+                    await session.execute(
+                        text("UPDATE tenants SET plan = 'enterprise' WHERE id = :id"),
+                        {"id": tenant_a},
+                    )
+
+        with pytest.raises(Exception):
+            async with AsyncSessionLocal() as session:
+                async with session.begin():
+                    await set_tenant_context(session, tenant_a)
+                    await session.execute(
+                        text("DELETE FROM tenants WHERE id = :id"),
+                        {"id": tenant_a},
+                    )
+    finally:
+        admin_url, admin_args = _asyncpg_engine_config(get_settings().DATABASE_URL)
+        admin_engine = create_async_engine(admin_url, connect_args=admin_args)
+        try:
+            async with admin_engine.begin() as conn:
+                await conn.execute(
+                    text("DELETE FROM tenants WHERE id IN (:a, :b)"),
+                    {"a": tenant_a, "b": tenant_b},
+                )
+        finally:
+            await admin_engine.dispose()

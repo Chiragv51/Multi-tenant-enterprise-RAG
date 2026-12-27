@@ -23,7 +23,7 @@ from sqlalchemy.pool import NullPool
 
 from app.core.config import get_settings
 from app.db.models import Chunk, Document, DocumentStatus, Group, Tenant, User
-from app.db.session import set_tenant_context
+from app.db.session import AsyncPlatformSessionLocal, set_tenant_context
 
 settings = get_settings()
 
@@ -51,7 +51,7 @@ async def dispose_local_app_engine():
 @pytest.fixture
 async def tenant_ids() -> tuple[uuid.UUID, uuid.UUID]:
     """Retrieve CityCare and SecureLife tenant IDs from the database."""
-    async with AppSessionLocal() as session:
+    async with AsyncPlatformSessionLocal() as session:
         stmt = select(Tenant.id, Tenant.name).where(
             Tenant.name.in_(["CityCare", "SecureLife"])
         )

@@ -20,8 +20,9 @@ config = context.config
 # Inject DATABASE_URL from environment so the ini file never contains creds.
 _raw_db_url = os.environ.get("DATABASE_URL") or get_settings().DATABASE_URL
 _db_url, _db_connect_args = _asyncpg_engine_config(_raw_db_url)
-# Alembic 1.x: set the url programmatically
-config.set_main_option("sqlalchemy.url", _db_url)
+# Alembic 1.x ConfigParser treats '%' as interpolation syntax; escape '%' -> '%%'
+# so get_main_option / async_engine_from_config receives the exact _db_url.
+config.set_main_option("sqlalchemy.url", _db_url.replace("%", "%%"))
 
 # Logging setup from alembic.ini
 if config.config_file_name is not None:

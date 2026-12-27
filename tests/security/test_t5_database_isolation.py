@@ -597,10 +597,16 @@ async def test_tenants_table_permissions_for_app_and_platform_admin() -> None:
     """Verify grant-based permissions on tenants table for rag_app vs rag_platform_admin."""
     unique_suffix = uuid.uuid4().hex[:8]
 
-    # 1. rag_app can SELECT tenants
+    # 1. Unscoped rag_app sees 0 tenants; pre-auth lookup returns only the hinted tenant
     async with AsyncSessionLocal() as app_sess:
-        res = await app_sess.execute(select(Tenant.id).limit(1))
-        assert res.scalar_one_or_none() is not None
+        async with app_sess.begin():
+            unscoped = await app_sess.execute(select(Tenant.id).limit(1))
+            assert unscoped.scalar_one_or_none() is None
+            await app_sess.execute(
+                text("SELECT set_config('app.tenant_lookup_hint', 'citycare', true)")
+            )
+            res = await app_sess.execute(select(Tenant.id).limit(1))
+            assert res.scalar_one_or_none() is not None
 
     # 2. rag_app cannot INSERT into tenants
     async with AsyncSessionLocal() as app_sess:

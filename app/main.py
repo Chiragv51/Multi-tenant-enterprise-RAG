@@ -59,7 +59,10 @@ PUBLIC_PATHS: frozenset[str] = frozenset(
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     # Startup actions (e.g., connection pools) can be initialized here
     yield
-    # Shutdown actions clean up here
+    # Shutdown actions: drain inline ingestion tasks before closing DB pools
+    from app.ingestion.queue import ingestion_queue
+
+    await ingestion_queue.shutdown(timeout=10.0)
     await close_db()
 
 
@@ -80,13 +83,14 @@ if settings.cors_origins_list:
         CORSMiddleware,
         allow_origins=settings.cors_origins_list,
         allow_credentials=True,
-        allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
         allow_headers=[
             "Authorization",
             "X-API-Key",
             "X-Tenant-ID",
             "X-Request-ID",
             "Content-Type",
+            "Accept",
         ],
     )
 
@@ -184,7 +188,8 @@ async def tenant_auth_middleware(request: Request, call_next):
         # Re-verify tenant and user directly against DB
         async with AsyncSessionLocal() as session:
             async with session.begin():
-                # 1. Verify tenant exists
+                # 1. Scope session to claimed tenant before querying tenants (strict RLS)
+                await set_tenant_context(session, claim_tenant_id)
                 tenant_stmt = select(Tenant).where(Tenant.id == claim_tenant_id)
                 tenant = (await session.execute(tenant_stmt)).scalar_one_or_none()
                 if not tenant:
@@ -214,10 +219,7 @@ async def tenant_auth_middleware(request: Request, call_next):
                         },
                     )
 
-                # 3. Scope session to tenant to respect RLS
-                await set_tenant_context(session, claim_tenant_id)
-
-                # 4. Verify user exists and belongs to this tenant
+                # 3. Verify user exists and belongs to this tenant (tenant context already set)
                 user_stmt = select(User).where(
                     User.tenant_id == claim_tenant_id,
                     User.id == claim_user_id,
@@ -278,7 +280,8 @@ async def tenant_auth_middleware(request: Request, call_next):
 
     async with AsyncSessionLocal() as session:
         async with session.begin():
-            # 1. Verify tenant exists and check status
+            # 1. Scope session to API key's tenant before querying tenants (strict RLS)
+            await set_tenant_context(session, tenant_hint)
             tenant_stmt = select(Tenant).where(Tenant.id == tenant_hint)
             tenant = (await session.execute(tenant_stmt)).scalar_one_or_none()
             if not tenant:

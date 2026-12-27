@@ -105,6 +105,18 @@ class IngestionQueue:
         """Directly process a job (useful for deterministic tests and queue workers)."""
         return await self.pipeline.process_job(job_id=job_id, tenant_id=tenant_id)
 
+    async def shutdown(self, timeout: float = 10.0) -> None:
+        """Gracefully await in-flight inline ingestion tasks before DB pool teardown."""
+        if not self._active_tasks:
+            return
+        pending = list(self._active_tasks)
+        logger.info("Draining %d inline ingestion task(s) on shutdown", len(pending))
+        done, still_pending = await asyncio.wait(pending, timeout=timeout)
+        for task in still_pending:
+            task.cancel()
+        if still_pending:
+            await asyncio.gather(*still_pending, return_exceptions=True)
+
 
 # Global singleton instance
 ingestion_queue = IngestionQueue()

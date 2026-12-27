@@ -20,8 +20,8 @@ This guide deploys a live recruiter-ready demo of **AegisRAG** at **₹0/month**
 ## Step 1: Supabase (PostgreSQL + pgvector + S3 Storage)
 
 1. Create a free project on [Supabase](https://supabase.com).
-2. Open **SQL Editor** and run `infra/supabase/setup_demo_roles.sql` (replace the placeholder passwords for `rag_app` and `rag_platform_admin`).
-3. Copy your **Session Pooler** (port `5432`) or **Direct** PostgreSQL connection strings from **Project Settings -> Database**, substituting `rag_app` and `rag_platform_admin` for `APP_DATABASE_URL` and `PLATFORM_DATABASE_URL` with `?sslmode=require`.
+2. Open **SQL Editor** and run `infra/supabase/setup_demo_roles.sql` (replace the placeholder passwords for `rag_demo_app` and `rag_demo_platform_admin`).
+3. Copy your **Session Pooler** (port `5432`) PostgreSQL connection string from **Project Settings -> Database**, substituting `rag_demo_app.<project-ref>` and `rag_demo_platform_admin.<project-ref>` for `APP_DATABASE_URL` and `PLATFORM_DATABASE_URL` with `?sslmode=require` (and `?ssl=require` for `DATABASE_URL` when running `alembic upgrade head`).
 4. Open **Storage** -> **Create bucket** named `tenant-documents` (Private).
 5. Go to **Project Settings -> Storage -> S3 Connection** and generate an S3 Access Key ID and Secret Access Key. Note the S3 Endpoint URL (`https://<project-ref>.supabase.co/storage/v1/s3`) and Region.
 
