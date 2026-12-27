@@ -66,7 +66,7 @@ SEED_DATA = [
         "users": [
             {
                 "email": "admin@citycare.org",
-                "role": "admin",
+                "role": "tenant_admin",
                 "groups": ["Hospital Administrators"],
             },
             {
@@ -107,22 +107,24 @@ SEED_DATA = [
             "Claims Adjusters",
             "Fraud Investigation",
             "Policy Support",
+            "claims_team",
+            "finance",
         ],
         "users": [
             {
                 "email": "admin@securelife.com",
-                "role": "admin",
+                "role": "tenant_admin",
                 "groups": ["Underwriting"],
             },
             {
                 "email": "underwriter.lead@securelife.com",
                 "role": "underwriter",
-                "groups": ["Underwriting"],
+                "groups": ["Underwriting", "finance"],
             },
             {
                 "email": "claims.adjuster@securelife.com",
                 "role": "claims_agent",
-                "groups": ["Claims Adjusters"],
+                "groups": ["Claims Adjusters", "claims_team"],
             },
             {
                 "email": "fraud.analyst@securelife.com",
@@ -132,7 +134,7 @@ SEED_DATA = [
             {
                 "email": "compliance@securelife.com",
                 "role": "auditor",
-                "groups": ["Underwriting", "Claims Adjusters"],
+                "groups": ["Underwriting", "Claims Adjusters", "finance"],
             },
         ],
         "sample_doc": {
@@ -142,6 +144,52 @@ SEED_DATA = [
                 "within 48 hours upon electronic submission of itemized receipts."
             ),
         },
+        "documents": [
+            {
+                "title": "SecureLife Health Claim Guidelines",
+                "content": (
+                    "SecureLife reimbursement policy: standard claims below $5,000 are processed "
+                    "within 48 hours upon electronic submission of itemized receipts."
+                ),
+                "acl_type": "tenant",
+            },
+            {
+                "title": "SecureLife Claims Team Standard Operating Procedures",
+                "content": (
+                    "Claims team operational workflow: adjudicate submitted hospital invoices "
+                    "against policy deductibles and out-of-pocket maximums before approval."
+                ),
+                "acl_type": "group",
+                "group_name": "claims_team",
+            },
+            {
+                "title": "SecureLife Financial Reimbursement Schedule",
+                "content": (
+                    "Financial settlement schedule: high-value disbursements exceeding $50,000 "
+                    "require dual-signoff from the Finance Controller and Chief Risk Officer."
+                ),
+                "acl_type": "group",
+                "group_name": "finance",
+            },
+            {
+                "title": "SecureLife Adjuster Discretionary Settlement Authority",
+                "content": (
+                    "Confidential adjuster settlement limits: senior adjusters retain discretionary "
+                    "settlement clearance authority up to $15,000 without committee review."
+                ),
+                "acl_type": "user",
+                "user_email": "claims.adjuster@securelife.com",
+            },
+            {
+                "title": "SecureLife Lead Underwriter Risk Assessment",
+                "content": (
+                    "Lead underwriter proprietary risk formulas: mortality adjustment models "
+                    "and actuarial multipliers for non-standard enterprise policy underwriting."
+                ),
+                "acl_type": "user",
+                "user_email": "underwriter.lead@securelife.com",
+            },
+        ],
     },
     {
         "name": "TechNova",
@@ -155,7 +203,7 @@ SEED_DATA = [
         "users": [
             {
                 "email": "admin@technova.io",
-                "role": "admin",
+                "role": "tenant_admin",
                 "groups": ["Platform Engineering"],
             },
             {
@@ -222,6 +270,7 @@ async def seed_tenant(session: AsyncSession, data: dict) -> Tenant:
         group_map[g_name] = group
 
     # 3. Upsert Users & Group Memberships
+    user_map: dict[str, User] = {}
     for u_data in data["users"]:
         stmt = select(User).where(
             User.tenant_id == tenant.id, User.email == u_data["email"]
@@ -229,7 +278,9 @@ async def seed_tenant(session: AsyncSession, data: dict) -> Tenant:
         res = await session.execute(stmt)
         user = res.scalar_one_or_none()
         expected_pw = (
-            "TenantAdminPass123!" if u_data["role"] == "admin" else "EmployeePass123!"
+            "TenantAdminPass123!"
+            if u_data["role"] in ("admin", "tenant_admin")
+            else "EmployeePass123!"
         )
         if not user:
             user = User(
@@ -245,6 +296,8 @@ async def seed_tenant(session: AsyncSession, data: dict) -> Tenant:
             user.password_hash = get_password_hash(expected_pw)
             await session.flush()
             logger.info("  Updated password hash for user '%s'", user.email)
+
+        user_map[u_data["email"]] = user
 
         # Memberships
         for g_name in u_data["groups"]:
@@ -266,52 +319,88 @@ async def seed_tenant(session: AsyncSession, data: dict) -> Tenant:
                     session.add(membership)
                     logger.info("    Added '%s' to group '%s'", user.email, g_name)
 
-    # 4. Upsert Sample Document, Chunk, and ACL
-    doc_info = data["sample_doc"]
-    stmt = select(Document).where(
-        Document.tenant_id == tenant.id, Document.title == doc_info["title"]
-    )
-    res = await session.execute(stmt)
-    doc = res.scalar_one_or_none()
+    # 4. Upsert Documents, Chunks, and ACLs
+    docs_to_seed = data.get("documents", [])
+    if not docs_to_seed and "sample_doc" in data:
+        docs_to_seed = [{**data["sample_doc"], "acl_type": "tenant"}]
 
-    source_hash = hashlib.sha256(doc_info["content"].encode("utf-8")).hexdigest()
-
-    if not doc:
-        doc = Document(
-            tenant_id=tenant.id,
-            title=doc_info["title"],
-            source_hash=source_hash,
-            version=1,
-            status=DocumentStatus.indexed,
+    for doc_info in docs_to_seed:
+        stmt = select(Document).where(
+            Document.tenant_id == tenant.id, Document.title == doc_info["title"]
         )
-        session.add(doc)
-        await session.flush()
-        logger.info("  Created document '%s'", doc.title)
+        res = await session.execute(stmt)
+        doc = res.scalar_one_or_none()
 
-        # Add chunk
-        # 384-dimensional synthetic dummy vector
-        dummy_vector = [0.01 * (i % 50) for i in range(384)]
-        chunk = Chunk(
-            tenant_id=tenant.id,
-            document_id=doc.id,
-            version=1,
-            chunk_index=0,
-            content=doc_info["content"],
-            embedding=dummy_vector,
-            page=1,
-            chunk_metadata={"section": "Overview", "seeded": True},
-        )
-        session.add(chunk)
+        source_hash = hashlib.sha256(doc_info["content"].encode("utf-8")).hexdigest()
 
-        # Add tenant-wide ACL entry
-        acl = DocumentACL(
-            tenant_id=tenant.id,
-            document_id=doc.id,
-            principal_type=PrincipalType.tenant,
-            principal_id=None,
-        )
-        session.add(acl)
-        logger.info("    Created chunk and tenant-wide ACL for '%s'", doc.title)
+        if not doc:
+            doc = Document(
+                tenant_id=tenant.id,
+                title=doc_info["title"],
+                source_hash=source_hash,
+                version=1,
+                status=DocumentStatus.indexed,
+            )
+            session.add(doc)
+            await session.flush()
+            logger.info("  Created document '%s'", doc.title)
+
+            # Add chunk
+            dummy_vector = [0.01 * (i % 50) for i in range(384)]
+            chunk = Chunk(
+                tenant_id=tenant.id,
+                document_id=doc.id,
+                version=1,
+                chunk_index=0,
+                content=doc_info["content"],
+                embedding=dummy_vector,
+                page=1,
+                chunk_metadata={"section": "Overview", "seeded": True},
+            )
+            session.add(chunk)
+
+            # Assign ACL according to specification
+            acl_type = doc_info.get("acl_type", "tenant")
+            if acl_type == "tenant":
+                acl = DocumentACL(
+                    tenant_id=tenant.id,
+                    document_id=doc.id,
+                    principal_type=PrincipalType.tenant,
+                    user_id=None,
+                    group_id=None,
+                )
+                session.add(acl)
+                logger.info("    Created tenant-wide ACL for '%s'", doc.title)
+            elif acl_type == "group":
+                grp_name = doc_info.get("group_name")
+                grp = group_map.get(grp_name)
+                if grp:
+                    acl = DocumentACL(
+                        tenant_id=tenant.id,
+                        document_id=doc.id,
+                        principal_type=PrincipalType.group,
+                        user_id=None,
+                        group_id=grp.id,
+                    )
+                    session.add(acl)
+                    logger.info(
+                        "    Created group ACL (%s) for '%s'", grp_name, doc.title
+                    )
+            elif acl_type == "user":
+                u_email = doc_info.get("user_email")
+                usr = user_map.get(u_email)
+                if usr:
+                    acl = DocumentACL(
+                        tenant_id=tenant.id,
+                        document_id=doc.id,
+                        principal_type=PrincipalType.user,
+                        user_id=usr.id,
+                        group_id=None,
+                    )
+                    session.add(acl)
+                    logger.info(
+                        "    Created user ACL (%s) for '%s'", u_email, doc.title
+                    )
 
     return tenant
 

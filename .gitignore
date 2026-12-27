@@ -2,6 +2,8 @@
 .env
 .env.*
 !.env.example
+!.env.prod.example
+!.env.demo.example
 
 # Python virtual environments
 .venv/
@@ -47,4 +49,7 @@ Thumbs.db
 # Logs
 *.log
 logs/
+
+# TLS certificates
+infra/nginx/certs/
 

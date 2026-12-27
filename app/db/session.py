@@ -2,6 +2,8 @@
 
 import uuid
 from collections.abc import AsyncGenerator
+from typing import Any
+from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 from fastapi import HTTPException, Request, status
 from sqlalchemy import text
@@ -16,14 +18,57 @@ from app.core.tenant import TenantContext
 
 settings = get_settings()
 
+
+def _asyncpg_engine_config(raw_url: str) -> tuple[str, dict[str, Any]]:
+    """Normalize postgresql+asyncpg URL and translate sslmode into asyncpg connect_args."""
+    parsed = urlparse(raw_url)
+    query_params = dict(parse_qsl(parsed.query, keep_blank_values=True))
+    sslmode = query_params.pop("sslmode", "").lower()
+    ssl_param = query_params.pop("ssl", "").lower()
+
+    clean_url = urlunparse(parsed._replace(query=urlencode(query_params)))
+    connect_args: dict[str, Any] = {}
+    if (
+        settings.DB_SSL_REQUIRE
+        or sslmode in {"require", "verify-ca", "verify-full"}
+        or ssl_param in {"true", "require", "1"}
+    ):
+        connect_args["ssl"] = "require"
+    return clean_url, connect_args
+
+
+_app_db_url, _app_connect_args = _asyncpg_engine_config(settings.APP_DATABASE_URL)
+_platform_db_url, _platform_connect_args = _asyncpg_engine_config(
+    settings.PLATFORM_DATABASE_URL
+)
+
 engine = create_async_engine(
-    settings.APP_DATABASE_URL,
+    _app_db_url,
     echo=settings.DEBUG,
     pool_pre_ping=True,
+    pool_size=settings.DB_POOL_SIZE,
+    max_overflow=settings.DB_MAX_OVERFLOW,
+    connect_args=_app_connect_args,
 )
 
 AsyncSessionLocal = async_sessionmaker(
     bind=engine,
+    class_=AsyncSession,
+    expire_on_commit=False,
+    autoflush=False,
+)
+
+platform_engine = create_async_engine(
+    _platform_db_url,
+    echo=settings.DEBUG,
+    pool_pre_ping=True,
+    pool_size=max(2, min(settings.DB_POOL_SIZE, 10)),
+    max_overflow=max(2, min(settings.DB_MAX_OVERFLOW, 10)),
+    connect_args=_platform_connect_args,
+)
+
+AsyncPlatformSessionLocal = async_sessionmaker(
+    bind=platform_engine,
     class_=AsyncSession,
     expire_on_commit=False,
     autoflush=False,
@@ -63,9 +108,14 @@ async def set_tenant_context(
 
 
 async def get_db() -> AsyncGenerator[AsyncSession, None]:
-    """Provide an async database session for a request without tenant context."""
+    """Provide an async database session for a request without tenant context.
+
+    Opens an explicit transaction that commits upon completion or rolls back on exception,
+    ensuring that any tenant context set during pre-authentication checks is cleanly discarded.
+    """
     async with AsyncSessionLocal() as session:
-        yield session
+        async with session.begin():
+            yield session
 
 
 async def get_current_tenant_db(
@@ -92,6 +142,31 @@ async def get_current_tenant_db(
             yield session
 
 
+async def get_platform_admin_db(
+    request: Request,
+) -> AsyncGenerator[AsyncSession, None]:
+    """Provide a database session for platform administration operations.
+
+    Restricted strictly to authenticated platform administrators.
+    Connects as `rag_platform_admin` (NOSUPERUSER, NOBYPASSRLS), which has least-privilege
+    access strictly to reading and modifying the `tenants` table. It has zero access
+    to documents, chunks, document_acl, or ingestion jobs.
+    """
+    tenant_context: TenantContext | None = getattr(
+        request.state, "tenant_context", None
+    )
+    if not tenant_context or tenant_context.role != "platform_admin":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Platform admin privileges required.",
+        )
+
+    async with AsyncPlatformSessionLocal() as session:
+        async with session.begin():
+            yield session
+
+
 async def close_db() -> None:
     """Dispose the database connection pool during application shutdown."""
     await engine.dispose()
+    await platform_engine.dispose()

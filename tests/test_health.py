@@ -1,3 +1,5 @@
+from unittest.mock import AsyncMock, MagicMock, patch
+
 import pytest
 from httpx import ASGITransport, AsyncClient
 
@@ -14,6 +16,37 @@ async def test_health_check_root():
         assert data["status"] == "healthy"
         assert "version" in data
         assert "X-Request-ID" in response.headers
+
+
+@pytest.mark.asyncio
+async def test_health_live_and_ready():
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        live = await client.get("/health/live")
+        assert live.status_code == 200
+        assert live.json()["status"] == "healthy"
+
+        mock_session = AsyncMock()
+        mock_session.execute = AsyncMock(return_value=MagicMock())
+        mock_cm = AsyncMock()
+        mock_cm.__aenter__ = AsyncMock(return_value=mock_session)
+        mock_cm.__aexit__ = AsyncMock(return_value=False)
+
+        mock_redis = AsyncMock()
+        mock_redis.ping = AsyncMock(return_value=True)
+        mock_redis.aclose = AsyncMock()
+
+        with (
+            patch("app.api.v1.health.AsyncSessionLocal", return_value=mock_cm),
+            patch("app.api.v1.health.aioredis.from_url", return_value=mock_redis),
+        ):
+            ready = await client.get("/health/ready")
+            assert ready.status_code == 200
+            assert ready.json() == {
+                "status": "ready",
+                "postgres": "ok",
+                "redis": "ok",
+            }
 
 
 @pytest.mark.asyncio

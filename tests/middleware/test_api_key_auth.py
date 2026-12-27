@@ -24,7 +24,7 @@ from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select
 
 from app.core.security import create_access_token, generate_api_key
-from app.db.models import APIKey, Tenant
+from app.db.models import APIKey, Tenant, User
 from app.db.session import AsyncSessionLocal, set_tenant_context
 from app.main import app
 
@@ -268,13 +268,28 @@ async def test_conflicting_authentication_credentials_rejected() -> None:
 
 
 @pytest.mark.asyncio
-async def test_existing_jwt_auth_continues_to_work() -> None:
+async def test_existing_jwt_auth_continues_to_work(
+    tenant_ids: tuple[uuid.UUID, uuid.UUID],
+) -> None:
     """Existing Bearer JWT authentication must continue to function seamlessly."""
-    user_id = uuid.uuid4()
-    tenant_id = uuid.uuid4()
+    tenant_a, _ = tenant_ids
+    unique_suffix = uuid.uuid4().hex[:8]
+
+    async with AsyncSessionLocal() as session:
+        async with session.begin():
+            await set_tenant_context(session, tenant_a)
+            user = User(
+                tenant_id=tenant_a,
+                email=f"jwt.svc.{unique_suffix}@citycare.org",
+                role="tenant_admin",
+            )
+            session.add(user)
+            await session.flush()
+            user_id = user.id
+
     jwt_token = create_access_token(
         user_id=user_id,
-        tenant_id=tenant_id,
+        tenant_id=tenant_a,
         role="tenant_admin",
         groups=["admin_group"],
     )
@@ -287,7 +302,7 @@ async def test_existing_jwt_auth_continues_to_work() -> None:
         )
         assert res.status_code == 200
         data = res.json()
-        assert data["tenant_id"] == str(tenant_id)
+        assert data["tenant_id"] == str(tenant_a)
         assert data["user_id"] == str(user_id)
         assert data["principal_type"] == "user"
         assert data["role"] == "tenant_admin"

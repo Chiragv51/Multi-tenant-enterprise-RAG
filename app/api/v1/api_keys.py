@@ -11,11 +11,12 @@ import logging
 import uuid
 from datetime import UTC, datetime
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Response, status
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.dependencies import require_tenant_admin_only
 from app.core.security import generate_api_key
 from app.core.tenant import TenantContext
 from app.db.models import APIKey
@@ -24,27 +25,6 @@ from app.db.session import get_current_tenant_db
 logger = logging.getLogger("api_keys")
 
 router = APIRouter(prefix="/api-keys", tags=["API Keys"])
-
-
-def require_tenant_admin(request: Request) -> TenantContext:
-    """Verify that the request is authenticated by a tenant administrator via JWT."""
-    ctx: TenantContext | None = getattr(request.state, "tenant_context", None)
-    if not ctx:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Authentication required.",
-        )
-    if ctx.principal_type != "user":
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="API keys cannot perform API key management operations.",
-        )
-    if ctx.role != "tenant_admin":
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Tenant administrator authorization required.",
-        )
-    return ctx
 
 
 class CreateAPIKeyRequest(BaseModel):
@@ -98,7 +78,7 @@ class RevokeAPIKeyResponse(BaseModel):
 )
 async def create_tenant_api_key(
     body: CreateAPIKeyRequest,
-    ctx: TenantContext = Depends(require_tenant_admin),
+    ctx: TenantContext = Depends(require_tenant_admin_only),
     session: AsyncSession = Depends(get_current_tenant_db),
 ) -> CreateAPIKeyResponse:
     """Generate a new machine-to-machine API key.
@@ -136,7 +116,7 @@ async def create_tenant_api_key(
     summary="List all API keys for the authenticated tenant",
 )
 async def list_tenant_api_keys(
-    ctx: TenantContext = Depends(require_tenant_admin),
+    ctx: TenantContext = Depends(require_tenant_admin_only),
     session: AsyncSession = Depends(get_current_tenant_db),
 ) -> list[APIKeyItemResponse]:
     """List API keys without exposing plaintext or hashes."""
@@ -158,6 +138,36 @@ async def list_tenant_api_keys(
     ]
 
 
+@router.get(
+    "/{key_id}",
+    response_model=APIKeyItemResponse,
+    summary="Get an API key metadata record by ID",
+)
+async def get_tenant_api_key(
+    key_id: uuid.UUID,
+    ctx: TenantContext = Depends(require_tenant_admin_only),
+    session: AsyncSession = Depends(get_current_tenant_db),
+) -> APIKeyItemResponse:
+    """Get API key metadata for a specific key within the authenticated tenant."""
+    stmt = select(APIKey).where(
+        APIKey.id == key_id,
+        APIKey.tenant_id == ctx.tenant_id,
+    )
+    api_key = (await session.execute(stmt)).scalar_one_or_none()
+    if not api_key:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="API key not found.",
+        )
+    return APIKeyItemResponse(
+        id=api_key.id,
+        name=api_key.name,
+        created_at=api_key.created_at,
+        revoked_at=api_key.revoked_at,
+        is_active=api_key.revoked_at is None,
+    )
+
+
 @router.post(
     "/{key_id}/revoke",
     response_model=RevokeAPIKeyResponse,
@@ -165,7 +175,7 @@ async def list_tenant_api_keys(
 )
 async def revoke_tenant_api_key(
     key_id: uuid.UUID,
-    ctx: TenantContext = Depends(require_tenant_admin),
+    ctx: TenantContext = Depends(require_tenant_admin_only),
     session: AsyncSession = Depends(get_current_tenant_db),
 ) -> RevokeAPIKeyResponse:
     """Revoke an API key so it stops authenticating immediately."""
@@ -204,7 +214,7 @@ async def revoke_tenant_api_key(
 )
 async def delete_tenant_api_key(
     key_id: uuid.UUID,
-    ctx: TenantContext = Depends(require_tenant_admin),
+    ctx: TenantContext = Depends(require_tenant_admin_only),
     session: AsyncSession = Depends(get_current_tenant_db),
 ) -> Response:
     """Permanently delete an API key."""

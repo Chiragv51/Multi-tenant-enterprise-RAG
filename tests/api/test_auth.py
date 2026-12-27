@@ -19,7 +19,7 @@ import uuid
 
 import pytest
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import select
+from sqlalchemy import select, text
 
 from app.core.security import verify_access_token
 from app.db.models import Tenant, User
@@ -31,8 +31,12 @@ from app.main import app
 async def seeded_citycare_credentials() -> dict[str, str]:
     """Retrieve CityCare tenant and admin user for login tests."""
     async with AsyncSessionLocal() as session:
-        stmt = select(Tenant).where(Tenant.name == "CityCare")
-        tenant = (await session.execute(stmt)).scalar_one()
+        async with session.begin():
+            await session.execute(
+                text("SELECT set_config('app.tenant_lookup_hint', 'citycare', true)")
+            )
+            stmt = select(Tenant).where(Tenant.name == "CityCare")
+            tenant = (await session.execute(stmt)).scalar_one()
         return {
             "tenant_id": str(tenant.id),
             "tenant_name": tenant.name,
@@ -173,6 +177,9 @@ async def test_user_without_password_hash_cannot_authenticate() -> None:
     test_email = f"nohash_{uuid.uuid4().hex[:8]}@citycare.org"
     async with AsyncSessionLocal() as session:
         # Retrieve CityCare tenant
+        await session.execute(
+            text("SELECT set_config('app.tenant_lookup_hint', 'citycare', true)")
+        )
         tenant_stmt = select(Tenant).where(Tenant.name == "CityCare")
         tenant = (await session.execute(tenant_stmt)).scalar_one()
 

@@ -9,7 +9,16 @@ import enum
 import uuid
 from datetime import datetime
 
-from sqlalchemy import Enum, ForeignKey, Integer, String, UniqueConstraint, text
+from sqlalchemy import (
+    BigInteger,
+    Enum,
+    ForeignKey,
+    Index,
+    Integer,
+    String,
+    UniqueConstraint,
+    text,
+)
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -29,6 +38,7 @@ class Document(Base):
     __table_args__ = (
         # Composite unique so (tenant_id, id) is a valid composite FK target
         UniqueConstraint("tenant_id", "id", name="uq_documents_tenant_id"),
+        Index("ix_documents_tenant_source_hash", "tenant_id", "source_hash"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(
@@ -52,7 +62,11 @@ class Document(Base):
         nullable=False,
         server_default=DocumentStatus.pending.value,
     )
+    file_size: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    mime_type: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    storage_path: Mapped[str | None] = mapped_column(String(1024), nullable=True)
     created_at: Mapped[datetime] = timestamp_now()
+    updated_at: Mapped[datetime] = timestamp_now()
 
     # Relationships
     tenant: Mapped["Tenant"] = relationship(back_populates="documents")  # noqa: F821

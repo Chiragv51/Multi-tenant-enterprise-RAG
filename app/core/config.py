@@ -76,23 +76,70 @@ class Settings(BaseSettings):
         "postgresql+asyncpg://rag_app:rag_app_password@localhost:5433/rag_enterprise_db"
     )
 
+    # PostgreSQL - Platform Admin Role (NOSUPERUSER, NOBYPASSRLS, restricted to tenant records)
+    POSTGRES_PLATFORM_USER: str = "rag_platform_admin"
+    POSTGRES_PLATFORM_PASSWORD: str = "rag_platform_password"
+    PLATFORM_DATABASE_URL: str = (
+        "postgresql+asyncpg://rag_platform_admin:rag_platform_password@localhost:5433/rag_enterprise_db"
+    )
+
     # Redis
     REDIS_HOST: str = "localhost"
     REDIS_PORT: int = 6379
     REDIS_PASSWORD: str = ""
     REDIS_URL: str = "redis://localhost:6379/0"
 
-    # MinIO
+    # MinIO / S3-compatible Object Storage
     MINIO_ENDPOINT: str = "localhost:9000"
     MINIO_ROOT_USER: str = "minioadmin"
     MINIO_ROOT_PASSWORD: str = "minioadmin"
     MINIO_BUCKET_DOCUMENTS: str = "tenant-documents"
     MINIO_SECURE: bool = False
+    MINIO_TIMEOUT_SECONDS: float = 2.0
+    S3_ENDPOINT_URL: str = ""
+    S3_REGION: str = "us-east-1"
+    S3_ACCESS_KEY_ID: str = ""
+    S3_SECRET_ACCESS_KEY: str = ""
+
+    # Cloud DB / Redis tuning (used by free-tier cloud demo; defaults preserve enterprise Docker)
+    DB_POOL_SIZE: int = 30
+    DB_MAX_OVERFLOW: int = 30
+    DB_SSL_REQUIRE: bool = False
+    REDIS_REQUIRED: bool = True
 
     # Model settings
     DEFAULT_EMBEDDING_MODEL: str = "BAAI/bge-small-en-v1.5"
+    RERANKER_MODE: str = "lexical"  # "lexical" | "cross_encoder"
+    RERANKER_MODEL: str = "BAAI/bge-reranker-base"
     LLM_PROVIDER: str = "openai"
+    LLM_MODEL: str = "gpt-4o-mini"
+    LLM_BASE_URL: str = "https://api.openai.com/v1"
     LLM_API_KEY: str = ""
+    LLM_TEMPERATURE: float = 0.1
+    LLM_TIMEOUT_SECONDS: float = 30.0
+    LLM_MAX_RETRIES: int = 3
+    GROQ_API_KEY: str = ""
+    GROQ_BASE_URL: str = "https://api.groq.com/openai/v1"
+    GROQ_MODEL: str = "openai/gpt-oss-120b"
+
+    # Cache & Rate Limiting (T16, T17)
+    QUERY_CACHE_TTL_SECONDS: int = 300
+    QUERY_CACHE_ENABLED: bool = True
+    RATE_LIMIT_TENANT_PER_MIN: int = 60
+    RATE_LIMIT_USER_PER_MIN: int = 10
+
+    # Production Edge Security (T26)
+    ALLOWED_HOSTS: str = "*"
+    CORS_ORIGINS: str = ""
+
+    @property
+    def allowed_hosts_list(self) -> list[str]:
+        hosts = [h.strip() for h in self.ALLOWED_HOSTS.split(",") if h.strip()]
+        return hosts or ["*"]
+
+    @property
+    def cors_origins_list(self) -> list[str]:
+        return [o.strip() for o in self.CORS_ORIGINS.split(",") if o.strip()]
 
     model_config = SettingsConfigDict(
         env_file=".env",
@@ -102,8 +149,17 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def validate_production_settings(self) -> Settings:
-        """Enforce strict production configuration validation when APP_ENV=production."""
-        if self.APP_ENV.lower() != "production":
+        """Enforce strict production/demo configuration validation."""
+        env_lower = self.APP_ENV.lower()
+        if env_lower == "demo":
+            parsed_app = urlparse(self.APP_DATABASE_URL)
+            app_user = unquote(parsed_app.username or "").split(".")[0].lower()
+            if app_user in {"postgres", "supabase_admin", "rag_user"}:
+                raise ValueError(
+                    "In demo mode, APP_DATABASE_URL must use a non-superuser, NOBYPASSRLS role (e.g. rag_app), never postgres."
+                )
+            return self
+        if env_lower != "production":
             return self
 
         # 1. DEBUG must be False

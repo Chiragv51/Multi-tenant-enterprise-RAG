@@ -21,9 +21,53 @@ from datetime import timedelta
 
 import pytest
 from httpx import ASGITransport, AsyncClient
+from sqlalchemy import select
 
 from app.core.security import create_access_token
+from app.db.models import Group, Tenant, User, UserGroup
+from app.db.session import AsyncSessionLocal, set_tenant_context
 from app.main import app
+
+
+@pytest.fixture
+async def seeded_user_token() -> dict[str, str | uuid.UUID | list[str]]:
+    """Create a persistent user with groups in CityCare for middleware tests."""
+    unique_suffix = uuid.uuid4().hex[:8]
+    async with AsyncSessionLocal() as session:
+        async with session.begin():
+            tenant_stmt = select(Tenant).where(Tenant.name == "CityCare")
+            tenant = (await session.execute(tenant_stmt)).scalar_one()
+            tenant_id = tenant.id
+
+            await set_tenant_context(session, tenant_id)
+            user = User(
+                tenant_id=tenant_id,
+                email=f"middleware.{unique_suffix}@citycare.org",
+                role="tenant_admin",
+            )
+            group1 = Group(tenant_id=tenant_id, name=f"Admins_{unique_suffix}")
+            group2 = Group(tenant_id=tenant_id, name=f"Ops_{unique_suffix}")
+            session.add_all([user, group1, group2])
+            await session.flush()
+
+            ug1 = UserGroup(tenant_id=tenant_id, user_id=user.id, group_id=group1.id)
+            ug2 = UserGroup(tenant_id=tenant_id, user_id=user.id, group_id=group2.id)
+            session.add_all([ug1, ug2])
+            await session.flush()
+
+            token = create_access_token(
+                user_id=user.id,
+                tenant_id=tenant_id,
+                role="tenant_admin",
+                groups=[group1.name, group2.name],
+            )
+            return {
+                "token": token,
+                "user_id": user.id,
+                "tenant_id": tenant_id,
+                "role": "tenant_admin",
+                "groups": sorted([group1.name, group2.name]),
+            }
 
 
 @pytest.fixture
@@ -159,19 +203,15 @@ async def test_protected_route_expired_token_returns_401() -> None:
 
 
 @pytest.mark.asyncio
-async def test_protected_route_valid_token_attaches_tenant_context() -> None:
+async def test_protected_route_valid_token_attaches_tenant_context(
+    seeded_user_token: dict[str, str | uuid.UUID | list[str]],
+) -> None:
     """Valid token creates expected TenantContext and allows protected endpoint execution."""
-    test_user_id = uuid.uuid4()
-    test_tenant_id = uuid.uuid4()
-    test_role = "tenant_admin"
-    test_groups = ["Admins", "Operations"]
-
-    token = create_access_token(
-        user_id=test_user_id,
-        tenant_id=test_tenant_id,
-        role=test_role,
-        groups=test_groups,
-    )
+    token = seeded_user_token["token"]
+    test_tenant_id = seeded_user_token["tenant_id"]
+    test_user_id = seeded_user_token["user_id"]
+    test_role = seeded_user_token["role"]
+    test_groups = seeded_user_token["groups"]
 
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as client:
@@ -185,18 +225,13 @@ async def test_protected_route_valid_token_attaches_tenant_context() -> None:
 
 
 @pytest.mark.asyncio
-async def test_client_supplied_tenant_id_in_query_ignored() -> None:
+async def test_client_supplied_tenant_id_in_query_ignored(
+    seeded_user_token: dict[str, str | uuid.UUID | list[str]],
+) -> None:
     """Client cannot override verified tenant context via query parameter or spoofing."""
-    verified_tenant = uuid.uuid4()
+    token = seeded_user_token["token"]
+    verified_tenant = seeded_user_token["tenant_id"]
     spoofed_tenant = uuid.uuid4()
-    user_id = uuid.uuid4()
-
-    token = create_access_token(
-        user_id=user_id,
-        tenant_id=verified_tenant,
-        role="employee",
-        groups=[],
-    )
 
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as client:

@@ -72,6 +72,15 @@ def apply_roles() -> None:
             )
             cur.execute(alter_role_stmt)
 
+            # 3. Set platform admin role password
+            alter_platform_stmt = sql.SQL(
+                "ALTER ROLE {role} WITH PASSWORD {password}"
+            ).format(
+                role=sql.Identifier(settings.POSTGRES_PLATFORM_USER),
+                password=sql.Literal(settings.POSTGRES_PLATFORM_PASSWORD),
+            )
+            cur.execute(alter_platform_stmt)
+
         logger.info(
             "Database roles, privileges, and runtime credentials applied successfully."
         )

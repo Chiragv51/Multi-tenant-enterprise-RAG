@@ -1,18 +1,28 @@
+import logging
 import re
+import time
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request, status
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse, Response
 from sqlalchemy import select
 from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.routing import Match
 
+from app.api.v1.admin_tenants import router as admin_tenants_router
 from app.api.v1.api_keys import router as api_keys_router
+from app.api.v1.ask import router as ask_router
 from app.api.v1.auth import router as auth_router
+from app.api.v1.documents import router as documents_router
 from app.api.v1.health import router as health_router
+from app.api.v1.retrieval import router as retrieval_router
+from app.api.v1.usage import router as usage_router
+from app.api.v1.users import router as users_router
 from app.core.config import get_settings
 from app.core.security import (
     AuthError,
@@ -21,16 +31,26 @@ from app.core.security import (
     verify_access_token,
 )
 from app.core.tenant import TenantContext
-from app.db.models import APIKey
+from app.db.models import APIKey, Group, Tenant, TenantStatus, User, UserGroup
 from app.db.session import AsyncSessionLocal, close_db, set_tenant_context
+from app.observability.metrics import (
+    HTTP_REQUEST_DURATION_SECONDS,
+    HTTP_REQUESTS_TOTAL,
+    render_prometheus_metrics,
+)
 
 settings = get_settings()
 
 PUBLIC_PATHS: frozenset[str] = frozenset(
     {
         "/health",
+        "/health/live",
+        "/health/ready",
         "/v1/health",
+        "/v1/health/live",
+        "/v1/health/ready",
         "/v1/auth/token",
+        "/metrics",
     }
 )
 
@@ -39,7 +59,10 @@ PUBLIC_PATHS: frozenset[str] = frozenset(
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     # Startup actions (e.g., connection pools) can be initialized here
     yield
-    # Shutdown actions clean up here
+    # Shutdown actions: drain inline ingestion tasks before closing DB pools
+    from app.ingestion.queue import ingestion_queue
+
+    await ingestion_queue.shutdown(timeout=10.0)
     await close_db()
 
 
@@ -51,6 +74,25 @@ app = FastAPI(
     docs_url="/docs",
     redoc_url="/redoc",
 )
+
+if settings.allowed_hosts_list != ["*"]:
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=settings.allowed_hosts_list)
+
+if settings.cors_origins_list:
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=settings.cors_origins_list,
+        allow_credentials=True,
+        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+        allow_headers=[
+            "Authorization",
+            "X-API-Key",
+            "X-Tenant-ID",
+            "X-Request-ID",
+            "Content-Type",
+            "Accept",
+        ],
+    )
 
 
 @app.middleware("http")
@@ -140,11 +182,80 @@ async def tenant_auth_middleware(request: Request, call_next):
                 },
             )
 
+        claim_tenant_id = uuid.UUID(claims["tenant_id"])
+        claim_user_id = uuid.UUID(claims["user_id"])
+
+        # Re-verify tenant and user directly against DB
+        async with AsyncSessionLocal() as session:
+            async with session.begin():
+                # 1. Scope session to claimed tenant before querying tenants (strict RLS)
+                await set_tenant_context(session, claim_tenant_id)
+                tenant_stmt = select(Tenant).where(Tenant.id == claim_tenant_id)
+                tenant = (await session.execute(tenant_stmt)).scalar_one_or_none()
+                if not tenant:
+                    return JSONResponse(
+                        status_code=status.HTTP_401_UNAUTHORIZED,
+                        headers={"X-Request-ID": request_id},
+                        content={
+                            "error": {
+                                "code": "UNAUTHORIZED",
+                                "message": "Tenant not found.",
+                                "request_id": request_id,
+                            }
+                        },
+                    )
+
+                # 2. Check tenant status (must be active)
+                if tenant.status != TenantStatus.active:
+                    return JSONResponse(
+                        status_code=status.HTTP_403_FORBIDDEN,
+                        headers={"X-Request-ID": request_id},
+                        content={
+                            "error": {
+                                "code": "FORBIDDEN",
+                                "message": f"Tenant is {tenant.status.value}.",
+                                "request_id": request_id,
+                            }
+                        },
+                    )
+
+                # 3. Verify user exists and belongs to this tenant (tenant context already set)
+                user_stmt = select(User).where(
+                    User.tenant_id == claim_tenant_id,
+                    User.id == claim_user_id,
+                )
+                user = (await session.execute(user_stmt)).scalar_one_or_none()
+                if not user:
+                    return JSONResponse(
+                        status_code=status.HTTP_401_UNAUTHORIZED,
+                        headers={"X-Request-ID": request_id},
+                        content={
+                            "error": {
+                                "code": "UNAUTHORIZED",
+                                "message": "User not found or revoked.",
+                                "request_id": request_id,
+                            }
+                        },
+                    )
+
+                # 5. Fetch fresh authoritative groups and map role from DB
+                groups_stmt = (
+                    select(Group.name)
+                    .join(UserGroup, UserGroup.group_id == Group.id)
+                    .where(
+                        UserGroup.tenant_id == claim_tenant_id,
+                        UserGroup.user_id == user.id,
+                        Group.tenant_id == claim_tenant_id,
+                    )
+                    .order_by(Group.name)
+                )
+                fresh_groups = list((await session.scalars(groups_stmt)).all())
+
         request.state.tenant_context = TenantContext(
-            tenant_id=uuid.UUID(claims["tenant_id"]),
-            user_id=uuid.UUID(claims["user_id"]),
-            role=claims["role"],
-            groups=claims["groups"],
+            tenant_id=claim_tenant_id,
+            user_id=claim_user_id,
+            role=user.role,
+            groups=fresh_groups,
             principal_type="user",
         )
         return await call_next(request)
@@ -169,6 +280,37 @@ async def tenant_auth_middleware(request: Request, call_next):
 
     async with AsyncSessionLocal() as session:
         async with session.begin():
+            # 1. Scope session to API key's tenant before querying tenants (strict RLS)
+            await set_tenant_context(session, tenant_hint)
+            tenant_stmt = select(Tenant).where(Tenant.id == tenant_hint)
+            tenant = (await session.execute(tenant_stmt)).scalar_one_or_none()
+            if not tenant:
+                return JSONResponse(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    headers={"X-Request-ID": request_id},
+                    content={
+                        "error": {
+                            "code": "UNAUTHORIZED",
+                            "message": "Invalid API key.",
+                            "request_id": request_id,
+                        }
+                    },
+                )
+
+            if tenant.status != TenantStatus.active:
+                return JSONResponse(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    headers={"X-Request-ID": request_id},
+                    content={
+                        "error": {
+                            "code": "FORBIDDEN",
+                            "message": f"Tenant is {tenant.status.value}.",
+                            "request_id": request_id,
+                        }
+                    },
+                )
+
+            # 2. Scope session to tenant to respect RLS
             await set_tenant_context(session, tenant_hint)
             stmt = select(APIKey).where(
                 APIKey.tenant_id == tenant_hint,
@@ -242,7 +384,8 @@ async def http_exception_handler(
                 "code": f"HTTP_{exc.status_code}",
                 "message": exc.detail,
                 "request_id": request_id,
-            }
+            },
+            "detail": exc.detail,
         },
     )
 
@@ -289,6 +432,59 @@ app.include_router(auth_router, prefix="/v1/auth")
 
 # Mount API key management endpoints at /v1/api-keys
 app.include_router(api_keys_router, prefix="/v1")
+
+# Mount document management endpoints at /v1/documents
+app.include_router(documents_router, prefix="/v1")
+
+# Mount retrieval and search endpoints at /v1/retrieval and /v1/search
+app.include_router(retrieval_router, prefix="/v1")
+
+# Mount Q&A SSE streaming endpoint at /v1/ask
+app.include_router(ask_router, prefix="/v1")
+
+# Mount tenant usage reporting endpoint at /v1/usage
+app.include_router(usage_router, prefix="/v1")
+
+
+@app.middleware("http")
+async def observability_and_correlation_middleware(request: Request, call_next):
+    """Attach X-Request-ID, record Prometheus HTTP metrics, and log request metadata."""
+    request_id = request.headers.get("X-Request-ID") or str(uuid.uuid4())
+    request.state.request_id = request_id
+    start = time.perf_counter()
+    response = await call_next(request)
+    duration = time.perf_counter() - start
+    path = request.url.path
+    HTTP_REQUESTS_TOTAL.labels(
+        method=request.method, path=path, status=str(response.status_code)
+    ).inc()
+    HTTP_REQUEST_DURATION_SECONDS.labels(method=request.method, path=path).observe(
+        duration
+    )
+    response.headers.setdefault("X-Request-ID", request_id)
+    logging.getLogger("api.access").info(
+        "http_request",
+        extra={
+            "request_id": request_id,
+            "status_code": response.status_code,
+            "duration_ms": round(duration * 1000, 2),
+        },
+    )
+    return response
+
+
+@app.get("/metrics", tags=["Observability"], include_in_schema=False)
+async def prometheus_metrics():
+    """Expose Prometheus metrics for scraping."""
+    payload, content_type = render_prometheus_metrics()
+    return Response(content=payload, media_type=content_type)
+
+
+# Mount user management endpoints at /v1/users
+app.include_router(users_router, prefix="/v1")
+
+# Mount platform admin tenant management at /v1/admin/tenants
+app.include_router(admin_tenants_router, prefix="/v1")
 
 
 @app.get("/")
