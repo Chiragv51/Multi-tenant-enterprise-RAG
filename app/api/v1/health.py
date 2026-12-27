@@ -48,15 +48,18 @@ async def readiness_check(response: Response) -> ReadinessResponse:
     try:
         client = aioredis.from_url(
             settings.REDIS_URL,
-            socket_connect_timeout=1.0,
-            socket_timeout=1.0,
+            socket_connect_timeout=3.0,
+            socket_timeout=3.0,
         )
         await client.ping()
         await client.aclose()
     except Exception:
-        redis_status = "unavailable"
+        redis_status = (
+            "unavailable" if settings.REDIS_REQUIRED else "optional_unavailable"
+        )
 
-    overall = "ready" if (pg_status == "ok" and redis_status == "ok") else "not_ready"
+    redis_ok = redis_status == "ok" or not settings.REDIS_REQUIRED
+    overall = "ready" if (pg_status == "ok" and redis_ok) else "not_ready"
     if overall != "ready":
         response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE
     return ReadinessResponse(

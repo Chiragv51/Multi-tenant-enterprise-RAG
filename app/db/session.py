@@ -2,6 +2,8 @@
 
 import uuid
 from collections.abc import AsyncGenerator
+from typing import Any
+from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 from fastapi import HTTPException, Request, status
 from sqlalchemy import text
@@ -16,12 +18,37 @@ from app.core.tenant import TenantContext
 
 settings = get_settings()
 
+
+def _asyncpg_engine_config(raw_url: str) -> tuple[str, dict[str, Any]]:
+    """Normalize postgresql+asyncpg URL and translate sslmode into asyncpg connect_args."""
+    parsed = urlparse(raw_url)
+    query_params = dict(parse_qsl(parsed.query, keep_blank_values=True))
+    sslmode = query_params.pop("sslmode", "").lower()
+    ssl_param = query_params.pop("ssl", "").lower()
+
+    clean_url = urlunparse(parsed._replace(query=urlencode(query_params)))
+    connect_args: dict[str, Any] = {}
+    if (
+        settings.DB_SSL_REQUIRE
+        or sslmode in {"require", "verify-ca", "verify-full"}
+        or ssl_param in {"true", "require", "1"}
+    ):
+        connect_args["ssl"] = "require"
+    return clean_url, connect_args
+
+
+_app_db_url, _app_connect_args = _asyncpg_engine_config(settings.APP_DATABASE_URL)
+_platform_db_url, _platform_connect_args = _asyncpg_engine_config(
+    settings.PLATFORM_DATABASE_URL
+)
+
 engine = create_async_engine(
-    settings.APP_DATABASE_URL,
+    _app_db_url,
     echo=settings.DEBUG,
     pool_pre_ping=True,
-    pool_size=30,
-    max_overflow=30,
+    pool_size=settings.DB_POOL_SIZE,
+    max_overflow=settings.DB_MAX_OVERFLOW,
+    connect_args=_app_connect_args,
 )
 
 AsyncSessionLocal = async_sessionmaker(
@@ -32,9 +59,12 @@ AsyncSessionLocal = async_sessionmaker(
 )
 
 platform_engine = create_async_engine(
-    settings.PLATFORM_DATABASE_URL,
+    _platform_db_url,
     echo=settings.DEBUG,
     pool_pre_ping=True,
+    pool_size=max(2, min(settings.DB_POOL_SIZE, 10)),
+    max_overflow=max(2, min(settings.DB_MAX_OVERFLOW, 10)),
+    connect_args=_platform_connect_args,
 )
 
 AsyncPlatformSessionLocal = async_sessionmaker(

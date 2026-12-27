@@ -89,12 +89,23 @@ class Settings(BaseSettings):
     REDIS_PASSWORD: str = ""
     REDIS_URL: str = "redis://localhost:6379/0"
 
-    # MinIO
+    # MinIO / S3-compatible Object Storage
     MINIO_ENDPOINT: str = "localhost:9000"
     MINIO_ROOT_USER: str = "minioadmin"
     MINIO_ROOT_PASSWORD: str = "minioadmin"
     MINIO_BUCKET_DOCUMENTS: str = "tenant-documents"
     MINIO_SECURE: bool = False
+    MINIO_TIMEOUT_SECONDS: float = 2.0
+    S3_ENDPOINT_URL: str = ""
+    S3_REGION: str = "us-east-1"
+    S3_ACCESS_KEY_ID: str = ""
+    S3_SECRET_ACCESS_KEY: str = ""
+
+    # Cloud DB / Redis tuning (used by free-tier cloud demo; defaults preserve enterprise Docker)
+    DB_POOL_SIZE: int = 30
+    DB_MAX_OVERFLOW: int = 30
+    DB_SSL_REQUIRE: bool = False
+    REDIS_REQUIRED: bool = True
 
     # Model settings
     DEFAULT_EMBEDDING_MODEL: str = "BAAI/bge-small-en-v1.5"

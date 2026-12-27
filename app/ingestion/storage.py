@@ -21,8 +21,94 @@ logger = logging.getLogger("ingestion.storage")
 settings = get_settings()
 
 
+class _BotoObjectRef:
+    def __init__(self, object_name: str) -> None:
+        self.object_name = object_name
+
+
+class _BotoResponseStream:
+    def __init__(self, body: Any) -> None:
+        self._body = body
+
+    def read(self) -> bytes:
+        return self._body.read()
+
+    def close(self) -> None:
+        self._body.close()
+
+    def release_conn(self) -> None:
+        return None
+
+
+class _BotoS3Adapter:
+    """Minimal MinIO-compatible adapter over boto3 for S3 endpoints with path prefixes (e.g. Supabase S3)."""
+
+    def __init__(
+        self,
+        endpoint_url: str,
+        access_key: str,
+        secret_key: str,
+        region: str,
+        timeout_seconds: float,
+    ) -> None:
+        import boto3
+        from botocore.config import Config
+
+        self._s3 = boto3.client(
+            "s3",
+            endpoint_url=endpoint_url,
+            aws_access_key_id=access_key,
+            aws_secret_access_key=secret_key,
+            region_name=region,
+            config=Config(
+                s3={"addressing_style": "path"},
+                connect_timeout=timeout_seconds,
+                read_timeout=timeout_seconds,
+                retries={"max_attempts": 2},
+            ),
+        )
+
+    def bucket_exists(self, bucket: str) -> bool:
+        try:
+            self._s3.head_bucket(Bucket=bucket)
+            return True
+        except Exception:
+            return False
+
+    def make_bucket(self, bucket: str) -> None:
+        self._s3.create_bucket(Bucket=bucket)
+
+    def put_object(
+        self,
+        bucket_name: str,
+        object_name: str,
+        data: io.BytesIO,
+        length: int,
+        content_type: str,
+    ) -> None:
+        self._s3.put_object(
+            Bucket=bucket_name,
+            Key=object_name,
+            Body=data.read(length),
+            ContentType=content_type,
+        )
+
+    def get_object(self, bucket_name: str, object_name: str) -> _BotoResponseStream:
+        resp = self._s3.get_object(Bucket=bucket_name, Key=object_name)
+        return _BotoResponseStream(resp["Body"])
+
+    def remove_object(self, bucket_name: str, object_name: str) -> None:
+        self._s3.delete_object(Bucket=bucket_name, Key=object_name)
+
+    def list_objects(
+        self, bucket_name: str, prefix: str = "", recursive: bool = True
+    ) -> list[_BotoObjectRef]:
+        resp = self._s3.list_objects_v2(Bucket=bucket_name, Prefix=prefix)
+        return [_BotoObjectRef(item["Key"]) for item in resp.get("Contents", [])]
+
+
 class StorageService:
-    """Tenant-scoped object storage service wrapping MinIO."""
+    """Tenant-scoped object storage service wrapping MinIO or S3-compatible storage."""
 
     def __init__(self, minio_client: Any | None = None) -> None:
         self.bucket = settings.MINIO_BUCKET_DOCUMENTS
@@ -36,11 +122,26 @@ class StorageService:
         if self._minio_client is not None:
             return self._minio_client
         try:
+            if settings.S3_ENDPOINT_URL:
+                client = _BotoS3Adapter(
+                    endpoint_url=settings.S3_ENDPOINT_URL,
+                    access_key=settings.S3_ACCESS_KEY_ID or settings.MINIO_ROOT_USER,
+                    secret_key=settings.S3_SECRET_ACCESS_KEY
+                    or settings.MINIO_ROOT_PASSWORD,
+                    region=settings.S3_REGION,
+                    timeout_seconds=max(5.0, settings.MINIO_TIMEOUT_SECONDS),
+                )
+                self._minio_client = client
+                return client
+
             import urllib3
             from minio import Minio
 
             http_client = urllib3.PoolManager(
-                timeout=urllib3.Timeout(connect=0.5, read=1.0),
+                timeout=urllib3.Timeout(
+                    connect=min(2.0, settings.MINIO_TIMEOUT_SECONDS),
+                    read=settings.MINIO_TIMEOUT_SECONDS,
+                ),
                 retries=urllib3.Retry(total=1, connect=1, read=1),
             )
             client = Minio(
@@ -53,7 +154,7 @@ class StorageService:
             self._minio_client = client
             return client
         except Exception as err:
-            logger.warning("Could not initialize MinIO client: %s", err)
+            logger.warning("Could not initialize object storage client: %s", err)
             return None
 
     def _ensure_bucket(self, client: Any) -> None:
