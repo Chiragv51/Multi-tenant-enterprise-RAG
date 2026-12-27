@@ -3,6 +3,7 @@
 .env.*
 !.env.example
 !.env.prod.example
+!.env.demo.example
 
 # Python virtual environments
 .venv/

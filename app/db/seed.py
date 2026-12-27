@@ -66,7 +66,7 @@ SEED_DATA = [
         "users": [
             {
                 "email": "admin@citycare.org",
-                "role": "admin",
+                "role": "tenant_admin",
                 "groups": ["Hospital Administrators"],
             },
             {
@@ -113,7 +113,7 @@ SEED_DATA = [
         "users": [
             {
                 "email": "admin@securelife.com",
-                "role": "admin",
+                "role": "tenant_admin",
                 "groups": ["Underwriting"],
             },
             {
@@ -203,7 +203,7 @@ SEED_DATA = [
         "users": [
             {
                 "email": "admin@technova.io",
-                "role": "admin",
+                "role": "tenant_admin",
                 "groups": ["Platform Engineering"],
             },
             {
@@ -278,7 +278,9 @@ async def seed_tenant(session: AsyncSession, data: dict) -> Tenant:
         res = await session.execute(stmt)
         user = res.scalar_one_or_none()
         expected_pw = (
-            "TenantAdminPass123!" if u_data["role"] == "admin" else "EmployeePass123!"
+            "TenantAdminPass123!"
+            if u_data["role"] in ("admin", "tenant_admin")
+            else "EmployeePass123!"
         )
         if not user:
             user = User(

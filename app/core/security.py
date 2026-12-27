@@ -83,7 +83,7 @@ def map_db_role_to_jwt_role(db_role: str) -> str:
     clean_role = (db_role or "").strip().lower()
     if clean_role == "platform_admin":
         return "platform_admin"
-    if clean_role == "admin":
+    if clean_role in ("admin", "tenant_admin"):
         return "tenant_admin"
     return "employee"
 

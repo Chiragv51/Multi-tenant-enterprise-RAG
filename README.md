@@ -1,196 +1,161 @@
-# Multi-Tenant Enterprise Knowledge Search (RAG) Platform
+# AegisRAG — Multi-Tenant Enterprise Knowledge Search (RAG) Platform
 
-A production-grade, multi-tenant enterprise search and question-answering platform built for MedInsure Labs. Features strict tenant isolation with PostgreSQL Row-Level Security (RLS), permission-aware hybrid search (vector + BM25) with cross-encoder reranking, and citation-backed streaming answers for B2B healthcare and insurance compliance.
+![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)
+![FastAPI](https://img.shields.io/badge/FastAPI-0.110%2B-009688?logo=fastapi&logoColor=white)
+![Next.js](https://img.shields.io/badge/Next.js-16-000000?logo=nextdotjs&logoColor=white)
+![PostgreSQL](https://img.shields.io/badge/PostgreSQL-16%20%2B%20pgvector-4169E1?logo=postgresql&logoColor=white)
+![Redis](https://img.shields.io/badge/Redis-Cache%20%26%20Rate%20Limit-DC382D?logo=redis&logoColor=white)
+![Groq](https://img.shields.io/badge/LLM-Groq%20GPT--OSS--120B-F55036)
+
+A production-grade, multi-tenant enterprise RAG platform featuring strict tenant isolation with PostgreSQL Row-Level Security (`RLS` + `FORCE RLS`), permission-aware hybrid search (`pgvector` + `tsvector` RRF + reranking), grounded streaming SSE answers with clickable citations, and a Next.js SaaS dashboard.
 
 ---
 
-## Architecture & Security Highlights
+## Architecture Diagram
 
 ```mermaid
 flowchart LR
-    C[Client] --> API[FastAPI + Auth + Rate Limit + Correlation ID]
-    API -->|/v1/ask| Cache[Redis Tenant-Isolated Query Cache]
-    Cache -->|Miss| Ret[Hybrid Retrieval: pgvector + tsvector RRF + Reranker]
-    Ret -->|ACL EXISTS + RLS| PG[(PostgreSQL 16 + pgvector)]
-    Ret --> LLM[Prompt Builder + Injection Defense + LLM SSE]
-    API -->|/v1/documents| MinIO[(MinIO Object Storage)]
-    API --> Q[Redis Queue] --> W[Ingestion Worker] --> PG
-    API --> Prom[Prometheus /metrics + JSON Logs]
+    UI["Next.js 16 SaaS Dashboard (Vercel)"] -->|"HTTPS + JWT / SSE"| API["FastAPI API (Render / Docker)"]
+    API -->|"/v1/ask"| Cache["Redis / Upstash (Tenant-Isolated Cache & Rate Limit)"]
+    Cache -->|Miss| Ret["Hybrid Retrieval: pgvector + tsvector RRF + Reranker"]
+    Ret -->|"ACL EXISTS + RLS"| PG[("PostgreSQL 16 + pgvector (Supabase / Docker)")]
+    Ret -->|"Prompt Defense + Citations"| LLM["Groq API (openai/gpt-oss-120b)"]
+    API -->|"/v1/documents"| S3[("MinIO / Supabase S3 Storage")]
+    API -->|"Async Queue / Inline Worker"| W["Ingestion Worker (PDF, DOCX, MD, HTML)"] --> PG
+    API --> Obs["Prometheus /metrics + Structured JSON Logs"]
 ```
 
-- **Row-Level Security (RLS) & FORCE RLS:** Every tenant-scoped table enforces strict kernel-level PostgreSQL RLS policies with `FORCE ROW LEVEL SECURITY`.
-- **Database Role Separation:**
-  - `rag_user`: Schema owner for Alembic DDL migrations and administrative seeding (isolated from request handling).
-  - `rag_app`: Application runtime user (`NOSUPERUSER`, `NOBYPASSRLS`) with DML access restricted by RLS; revoked from modifying the `tenants` table.
-  - `rag_platform_admin`: Dedicated least-privilege role (`NOSUPERUSER`, `NOBYPASSRLS`) restricted solely to tenant lifecycle management.
-- **Fail-Closed Access Control:** Zero-tenant-context queries return 0 rows. Documents without explicit ACLs are completely invisible to search and retrieval.
-- **Transaction-Local Isolation:** Tenant context is set per transaction via `SELECT set_config('app.tenant_id', :tenant_id, true)`, preventing connection pool leakage.
-- **Tenant-Isolated Cache & Rate Limiting:** Redis query cache keys include `tenant_id`, `user_id`, and a per-tenant invalidation epoch; token-bucket rate limiting enforces per-tenant and per-user quotas.
+---
+
+## Tech Stack
+
+- **Frontend:** Next.js 16 (App Router), TypeScript, Tailwind CSS, Lucide Icons
+- **Backend API:** FastAPI, Pydantic v2, SQLAlchemy 2.0 (async), Alembic, Uvicorn
+- **Database & Vector Search:** PostgreSQL 16 + `pgvector` + `tsvector` full-text search + `RLS` / `FORCE RLS`
+- **Object Storage:** MinIO (Docker) / Supabase S3-compatible storage (`boto3` adapter)
+- **Caching & Rate Limiting:** Redis / Upstash TLS (`rediss://`)
+- **LLM & Embeddings:** Groq API (`openai/gpt-oss-120b`) with extractive fallback, lexical/cross-encoder reranking
 
 ---
 
-## Prerequisites
+## Key Features
 
-- **Python:** 3.11+ (Python 3.11, 3.12, or 3.13)
-- **Docker & Docker Compose:** Docker Desktop or Docker Engine with Compose V2
-- **Git**
+- **Kernel-Level Tenant Isolation:** Every tenant-scoped table enforces PostgreSQL `RLS` and `FORCE ROW LEVEL SECURITY` via transaction-local `set_config('app.tenant_id', :tenant_id, true)` under least-privilege `NOSUPERUSER NOBYPASSRLS` roles (`rag_app`, `rag_platform_admin`).
+- **Document ACL Pre-Filtering:** Supports `tenant_wide` and `restricted` (user/group) ACLs enforced prior to vector/lexical ranking.
+- **Hybrid Retrieval & Grounded Streaming:** Combines dense vector similarity + BM25/tsvector with Reciprocal Rank Fusion (RRF), prompt-injection sanitization, abstention on insufficient evidence, and real-time SSE (`/v1/ask`) with clickable source citations.
+- **Ingestion Pipeline:** Supports PDF, DOCX, Markdown, TXT, and HTML parsing, idempotent hashing, versioning, deletion, retry/DLQ, and both dedicated worker (`docker-compose.prod.yml`) and inline worker (`ENABLE_INLINE_WORKER=true`) modes.
+- **SaaS Dashboard (`frontend/`):** Login/registration, overview metrics, document upload with live job polling, streaming AI chat with citation drawer, team & API key management, usage analytics, and settings.
 
 ---
 
-## Local Setup Guide
+## Local Setup
 
 ### 1. Environment Configuration
 
-Clone the repository and copy the environment template:
 ```bash
 cp .env.example .env
 ```
 
-Review `.env` to verify development database credentials and ports. For local development on host, PostgreSQL is forwarded to port `5433`:
-```env
-POSTGRES_USER=rag_user
-POSTGRES_PASSWORD=rag_secure_password
-POSTGRES_DB=rag_enterprise_db
-POSTGRES_PORT=5433
-POSTGRES_HOST=localhost
+Start PostgreSQL (`pgvector`), Redis, and MinIO:
 
-DATABASE_URL=postgresql+asyncpg://rag_user:rag_secure_password@localhost:5433/rag_enterprise_db
-POSTGRES_APP_USER=rag_app
-POSTGRES_APP_PASSWORD=rag_app_password
-APP_DATABASE_URL=postgresql+asyncpg://rag_app:rag_app_password@localhost:5433/rag_enterprise_db
-POSTGRES_PLATFORM_USER=rag_platform_admin
-POSTGRES_PLATFORM_PASSWORD=rag_platform_password
-PLATFORM_DATABASE_URL=postgresql+asyncpg://rag_platform_admin:rag_platform_password@localhost:5433/rag_enterprise_db
-```
-
-### 2. Install Dependencies
-
-Create and activate a virtual environment, then install requirements in editable mode with development dependencies:
-```bash
-python -m venv .venv
-# Linux / macOS:
-source .venv/bin/activate
-# Windows:
-.venv\Scripts\activate
-
-python -m pip install --upgrade pip
-pip install -e ".[dev]"
-```
-
-### 3. Start Infrastructure Services
-
-Spin up PostgreSQL (with pgvector), Redis, and MinIO:
 ```bash
 docker compose up -d
-```
-
-Verify all containers are healthy:
-```bash
 docker compose ps
 ```
 
-### 4. Apply Database Migrations
+### 2. Backend Setup
 
-Apply Alembic schema migrations as the schema owner (`rag_user`):
 ```bash
+python -m venv .venv
+# Windows: .venv\Scripts\activate
+# Linux/macOS: source .venv/bin/activate
+
+pip install --upgrade pip
+pip install -e ".[dev]"
+
 alembic upgrade head
-```
-
-### 5. Provision Least-Privilege Database Roles
-
-Create runtime roles (`rag_app`, `rag_platform_admin`), grant schema permissions, enforce `NOBYPASSRLS`, and configure passwords:
-```bash
 python infra/postgres/apply_roles.py
-```
-
-### 6. Seed Development Data
-
-Seed sample tenants (`CityCare`, `SecureLife`, `TechNova`), users, groups, and documents:
-```bash
 python -m app.db.seed
 ```
 
----
+Start the API and background worker:
 
-## Application Startup
-
-Run the FastAPI application with Uvicorn:
 ```bash
 uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
+python -u -m app.ingestion.worker --poll-timeout 1
 ```
 
-- **Interactive API Documentation (Swagger):** `http://localhost:8000/docs`
-- **Alternative Documentation (ReDoc):** `http://localhost:8000/redoc`
-- **Health Check Endpoint:** `http://localhost:8000/health`
-- **Prometheus Metrics Endpoint:** `http://localhost:8000/metrics`
+### 3. Frontend Setup
 
-Start the background ingestion worker:
 ```bash
-python -m app.ingestion.worker
+cd frontend
+cp .env.example .env.local
+npm install
+npm run dev
 ```
 
-### Key API Endpoints (`/v1`)
+Open `http://localhost:3000` (API docs at `http://localhost:8000/docs`).
+
+---
+
+## Free Cloud Deployment (₹0 Tier)
+
+Deploy a live demo without modifying the enterprise Docker setup (`docker-compose.yml` / `docker-compose.prod.yml`):
+
+- **Frontend:** Vercel Hobby (`frontend/`, `frontend/vercel.json`)
+- **Backend + Inline Worker:** Render Free Web Service (`render.yaml`, `ENABLE_INLINE_WORKER=true`)
+- **Database + Storage:** Supabase Free (`pgvector` + `infra/supabase/setup_demo_roles.sql` + S3-compatible storage)
+- **Redis:** Upstash Free (`rediss://`, optional via `REDIS_REQUIRED=false`)
+- **LLM:** Groq Free API (`GROQ_API_KEY`)
+
+See the full step-by-step guide in [docs/CLOUD_DEMO_DEPLOYMENT.md](docs/CLOUD_DEMO_DEPLOYMENT.md) and environment template in `.env.demo.example`.
+
+---
+
+## API Documentation
+
+- **Swagger UI:** `/docs`
+- **ReDoc:** `/redoc`
+- **Health Checks:** `GET /health/live`, `GET /health/ready`
+- **Metrics:** `GET /metrics`
 
 | Endpoint | Role | Purpose |
 | --- | --- | --- |
 | `POST /v1/auth/token` | Any | Issue tenant-scoped JWT |
-| `POST /v1/admin/tenants` | Platform Admin | Onboard / manage tenants |
-| `POST /v1/users`, `POST /v1/users/groups` | Tenant Admin | Manage tenant users and groups |
-| `POST /v1/documents`, `PUT /v1/documents/{id}`, `DELETE /v1/documents/{id}` | Tenant Admin | Upload, version, and delete documents with ACLs |
-| `PUT /v1/documents/{id}/acl` | Tenant Admin | Update document ACLs (invalidates tenant cache) |
-| `POST /v1/search` | Employee / Admin | ACL-enforced vector, full-text, or hybrid + reranked search |
-| `POST /v1/ask` | Employee / Admin | Grounded RAG Q&A with citations, abstention, and SSE streaming |
-| `GET /v1/usage` | Tenant Admin | Aggregated token, cost, and latency metrics |
-
-### Evaluation, Benchmark & Demo
-
-```bash
-# Run 210-doc / 60-question RAG ablation study (outputs eval/ablation_results.json)
-python -m eval.run_eval
-
-# Run async concurrency benchmark
-python -m tests.load.benchmark_rag --concurrency 20 --requests 100
-
-# Run end-to-end demo against live API
-python -m scripts.demo_e2e --url http://localhost:8000 --email <email> --password <pw> --tenant-id <uuid>
-```
+| `GET /v1/me` | Authenticated | Inspect active tenant, user, and role |
+| `POST /v1/admin/tenants` | Platform Admin | Onboard and manage tenants |
+| `GET/POST/DELETE /v1/users` | Tenant Admin | Manage tenant team members |
+| `GET/POST/DELETE /v1/api-keys` | Tenant Admin | Issue, list, revoke, and delete API keys |
+| `GET/POST/DELETE /v1/documents` | Tenant Admin / Employee | Upload, list, poll jobs, and delete documents |
+| `PUT /v1/documents/{id}/acl` | Tenant Admin | Update document ACLs and invalidate cache |
+| `POST /v1/search` | Employee / Admin | ACL-enforced hybrid search |
+| `POST /v1/ask` | Employee / Admin | Grounded RAG Q&A with SSE streaming & citations |
+| `GET /v1/usage` | Tenant Admin | Aggregated token, cost, and latency analytics |
 
 ---
 
-## Testing & Quality Assurance
+## Demo Limitations
 
-### Run Full Test Suite
+- **Cold Starts:** Render Free web services spin down after 15 minutes of inactivity (~30–50s cold start on first request).
+- **Inline Ingestion:** In free cloud mode (`ENABLE_INLINE_WORKER=true`), document ingestion runs asynchronously inside the FastAPI process rather than a separate worker container; large batch uploads should use `docker-compose.prod.yml`.
+- **Groq Free Quota:** Rate-limited by Groq free-tier TPM/RPM; on provider errors or rate limits, the pipeline falls back to grounded extractive responses.
+- **Public Registration:** Enterprise workspaces are tenant-isolated; new users are provisioned by a Tenant Admin (`POST /v1/users`) or seeded via `python -m app.db.seed`.
+
+---
+
+## Testing & Verification
+
 ```bash
+# Full backend test suite
 pytest -v
-```
 
-### Run Dedicated Security Test Suite
-```bash
-pytest -v tests/security/
-```
+# Targeted security & cloud demo tests
+pytest -v tests/security/ tests/test_cloud_demo_config.py
 
-### Run Code Formatting & Linting Checks
-```bash
+# Linting & formatting
 ruff check .
 black --check .
+
+# Frontend lint & production build
+cd frontend && npm run lint && npm run build
 ```
-
----
-
-## Troubleshooting
-
-- **`FATAL: role "rag_app" does not exist` or `password authentication failed`:**
-  Run `python infra/postgres/apply_roles.py` to recreate the roles and sync passwords defined in your `.env`.
-- **`Connection refused` on port 5433:**
-  Check if `rag_postgres` container is running via `docker compose ps`. Note that host machines map to port `5433`, while inside Docker networks it connects on `5432`.
-- **`Zero rows returned` unexpectedly during manual queries:**
-  Queries executed under `rag_app` enforce Row-Level Security. You must execute `SELECT set_config('app.tenant_id', '<tenant_uuid>', true);` within an active transaction block before querying tenant tables.
-- **Database reset:**
-  To wipe and recreate local database volumes:
-  ```bash
-  docker compose down -v
-  docker compose up -d
-  alembic upgrade head
-  python infra/postgres/apply_roles.py
-  python -m app.db.seed
-  ```
