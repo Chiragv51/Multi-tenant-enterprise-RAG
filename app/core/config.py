@@ -117,6 +117,19 @@ class Settings(BaseSettings):
     RATE_LIMIT_TENANT_PER_MIN: int = 60
     RATE_LIMIT_USER_PER_MIN: int = 10
 
+    # Production Edge Security (T26)
+    ALLOWED_HOSTS: str = "*"
+    CORS_ORIGINS: str = ""
+
+    @property
+    def allowed_hosts_list(self) -> list[str]:
+        hosts = [h.strip() for h in self.ALLOWED_HOSTS.split(",") if h.strip()]
+        return hosts or ["*"]
+
+    @property
+    def cors_origins_list(self) -> list[str]:
+        return [o.strip() for o in self.CORS_ORIGINS.split(",") if o.strip()]
+
     model_config = SettingsConfigDict(
         env_file=".env",
         env_file_encoding="utf-8",

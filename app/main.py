@@ -7,9 +7,11 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request, status
 from fastapi.exceptions import RequestValidationError
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
 from sqlalchemy import select
 from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.routing import Match
 
 from app.api.v1.admin_tenants import router as admin_tenants_router
@@ -42,7 +44,11 @@ settings = get_settings()
 PUBLIC_PATHS: frozenset[str] = frozenset(
     {
         "/health",
+        "/health/live",
+        "/health/ready",
         "/v1/health",
+        "/v1/health/live",
+        "/v1/health/ready",
         "/v1/auth/token",
         "/metrics",
     }
@@ -65,6 +71,24 @@ app = FastAPI(
     docs_url="/docs",
     redoc_url="/redoc",
 )
+
+if settings.allowed_hosts_list != ["*"]:
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=settings.allowed_hosts_list)
+
+if settings.cors_origins_list:
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=settings.cors_origins_list,
+        allow_credentials=True,
+        allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+        allow_headers=[
+            "Authorization",
+            "X-API-Key",
+            "X-Tenant-ID",
+            "X-Request-ID",
+            "Content-Type",
+        ],
+    )
 
 
 @app.middleware("http")
