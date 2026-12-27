@@ -149,8 +149,17 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def validate_production_settings(self) -> Settings:
-        """Enforce strict production configuration validation when APP_ENV=production."""
-        if self.APP_ENV.lower() != "production":
+        """Enforce strict production/demo configuration validation."""
+        env_lower = self.APP_ENV.lower()
+        if env_lower == "demo":
+            parsed_app = urlparse(self.APP_DATABASE_URL)
+            app_user = unquote(parsed_app.username or "").split(".")[0].lower()
+            if app_user in {"postgres", "supabase_admin", "rag_user"}:
+                raise ValueError(
+                    "In demo mode, APP_DATABASE_URL must use a non-superuser, NOBYPASSRLS role (e.g. rag_app), never postgres."
+                )
+            return self
+        if env_lower != "production":
             return self
 
         # 1. DEBUG must be False

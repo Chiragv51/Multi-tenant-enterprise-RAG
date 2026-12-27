@@ -42,7 +42,8 @@ This guide deploys a live recruiter-ready demo of **AegisRAG** at **₹0/month**
    - `GROQ_API_KEY`
    - `CORS_ORIGINS` (update with your Vercel URL after Step 4)
 4. Deploy. `render.yaml` automatically runs `alembic upgrade head` and starts `uvicorn app.main:app`.
-5. Once live, seed demo tenants/users via Render Shell (or locally pointing `DATABASE_URL` to Supabase):
+5. Immediately after `alembic upgrade head` completes, open Supabase **SQL Editor** and run `infra/supabase/post_migration_grants.sql` to lock down least-privilege grants across all migrated tables.
+6. Seed demo tenants/users via Render Shell (or locally pointing `DATABASE_URL` to Supabase):
    ```bash
    python -m app.db.seed
    ```
