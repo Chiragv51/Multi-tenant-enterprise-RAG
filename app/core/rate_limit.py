@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 import uuid
@@ -24,16 +25,24 @@ class RateLimiter:
     def __init__(self, redis_url: str | None = None) -> None:
         self._redis_url = redis_url or settings.REDIS_URL
         self._client: aioredis.Redis | None = None
+        self._loop: asyncio.AbstractEventLoop | None = None
         self._memory_buckets: dict[str, tuple[int, int]] = {}
 
     def _get_client(self) -> aioredis.Redis | None:
-        if self._client is None:
+        try:
+            running_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            running_loop = None
+        if self._client is None or (
+            self._loop is not None and self._loop is not running_loop
+        ):
             self._client = aioredis.from_url(
                 self._redis_url,
                 decode_responses=True,
                 socket_connect_timeout=0.5,
                 socket_timeout=0.5,
             )
+            self._loop = running_loop
         return self._client
 
     async def _increment_bucket(self, key: str, window_seconds: int = 60) -> int:

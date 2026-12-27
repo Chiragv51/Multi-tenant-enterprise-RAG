@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import re
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator
@@ -245,6 +246,12 @@ class OpenAILLMClient(BaseLLMClient):
             max_retries if max_retries is not None else settings.LLM_MAX_RETRIES
         )
 
+    def __repr__(self) -> str:
+        return (
+            f"OpenAILLMClient(base_url={self.base_url!r}, model={self.model!r}, "
+            "api_key='***')"
+        )
+
     async def stream_answer(
         self,
         system_prompt: str,
@@ -276,6 +283,19 @@ class OpenAILLMClient(BaseLLMClient):
                         headers=headers,
                         json=payload,
                     ) as resp:
+                        if resp.status_code == 429:
+                            retry_after_raw = resp.headers.get("Retry-After")
+                            await resp.aread()
+                            raise httpx.HTTPStatusError(
+                                f"Rate limited by LLM provider (HTTP 429, retry_after={retry_after_raw})",
+                                request=resp.request,
+                                response=resp,
+                            )
+                        if 400 <= resp.status_code < 500:
+                            await resp.aread()
+                            raise RuntimeError(
+                                f"LLM provider rejected request with HTTP {resp.status_code}"
+                            )
                         resp.raise_for_status()
                         async for line in resp.aiter_lines():
                             if not line.startswith("data: "):
@@ -292,10 +312,29 @@ class OpenAILLMClient(BaseLLMClient):
                             if delta:
                                 yield delta
                         return
+            except httpx.TimeoutException as err:
+                last_err = RuntimeError(f"LLM request timed out: {type(err).__name__}")
+            except httpx.HTTPStatusError as err:
+                status_code = err.response.status_code if err.response else "unknown"
+                last_err = RuntimeError(f"LLM provider HTTP {status_code}")
+                if err.response is not None and err.response.status_code == 429:
+                    retry_after = err.response.headers.get("Retry-After")
+                    delay = (
+                        min(float(retry_after), 5.0)
+                        if retry_after and retry_after.replace(".", "", 1).isdigit()
+                        else 0.5 * (2**attempt)
+                    )
+                    if attempt < self.max_retries - 1:
+                        await asyncio.sleep(delay)
+                    continue
+            except RuntimeError:
+                raise
             except Exception as err:
-                last_err = err
-                if attempt < self.max_retries - 1:
-                    await asyncio.sleep(0.5 * (2**attempt))
+                last_err = RuntimeError(f"LLM request failed: {type(err).__name__}")
+
+            if attempt < self.max_retries - 1:
+                await asyncio.sleep(0.5 * (2**attempt))
+
         raise RuntimeError(
             f"LLM streaming failed after {self.max_retries} attempts: {last_err}"
         )
@@ -323,13 +362,30 @@ class OpenAILLMClient(BaseLLMClient):
         )
 
 
+_PLACEHOLDER_KEYS = frozenset({"", "mock-or-real-api-key", "your-groq-api-key"})
+
+
 def get_llm_client() -> BaseLLMClient:
-    """Return configured LLM client, falling back to deterministic extractive client if no API key."""
-    api_key = (settings.LLM_API_KEY or "").strip()
-    if (
-        not api_key
-        or api_key == "mock-or-real-api-key"
-        or settings.LLM_PROVIDER.lower() == "mock"
-    ):
+    """Return configured LLM client (Groq, OpenAI, or deterministic extractive fallback)."""
+    provider = (settings.LLM_PROVIDER or "").strip().lower()
+    if provider == "mock":
         return ExtractiveFallbackLLMClient()
-    return OpenAILLMClient(api_key=api_key)
+
+    groq_key = (settings.GROQ_API_KEY or os.getenv("GROQ_API_KEY", "")).strip()
+    if provider == "groq" or (
+        groq_key not in _PLACEHOLDER_KEYS
+        and (settings.LLM_API_KEY or "").strip() in _PLACEHOLDER_KEYS
+    ):
+        if groq_key not in _PLACEHOLDER_KEYS:
+            return OpenAILLMClient(
+                api_key=groq_key,
+                base_url=settings.GROQ_BASE_URL,
+                model=settings.GROQ_MODEL,
+            )
+        if provider == "groq":
+            return ExtractiveFallbackLLMClient()
+
+    api_key = (settings.LLM_API_KEY or "").strip()
+    if api_key not in _PLACEHOLDER_KEYS:
+        return OpenAILLMClient(api_key=api_key)
+    return ExtractiveFallbackLLMClient()

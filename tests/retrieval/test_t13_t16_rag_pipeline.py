@@ -6,6 +6,7 @@ import json
 import uuid
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import pytest
 from starlette.requests import Request
 
@@ -14,7 +15,9 @@ from app.core.tenant import TenantContext
 from app.retrieval.cache import TenantQueryCache
 from app.retrieval.qa import (
     ExtractiveFallbackLLMClient,
+    OpenAILLMClient,
     build_rag_prompt,
+    get_llm_client,
     sanitize_chunk_text,
 )
 from app.retrieval.reranker import CrossEncoderReranker, LexicalFallbackReranker
@@ -170,6 +173,11 @@ async def test_t15_ask_sse_streaming_and_citations():
             "app.api.v1.ask.RetrievalService.search_chunks_hybrid",
             new=AsyncMock(return_value=[chunk]),
         ),
+        patch(
+            "app.api.v1.ask.get_llm_client",
+            return_value=ExtractiveFallbackLLMClient(),
+        ),
+        patch("app.api.v1.ask._record_usage_scoped", new=AsyncMock()),
     ):
         resp = await ask_question(
             req=AskRequest(
@@ -232,3 +240,85 @@ async def test_t15_ask_abstains_when_no_chunks_found():
         assert payload["answer"] is None
         assert payload["reason"] == "not_found"
         assert payload["citations"] == []
+
+
+def test_groq_client_selection_and_fallback(monkeypatch):
+    from app.retrieval import qa as qa_mod
+
+    monkeypatch.setattr(qa_mod.settings, "LLM_PROVIDER", "groq")
+    monkeypatch.setattr(qa_mod.settings, "GROQ_API_KEY", "")
+    monkeypatch.setattr(qa_mod.settings, "LLM_API_KEY", "")
+    monkeypatch.delenv("GROQ_API_KEY", raising=False)
+    assert isinstance(get_llm_client(), ExtractiveFallbackLLMClient)
+
+    monkeypatch.setattr(qa_mod.settings, "GROQ_API_KEY", "gsk_test_dummy_secret_value")
+    client = get_llm_client()
+    assert isinstance(client, OpenAILLMClient)
+    assert client.base_url == "https://api.groq.com/openai/v1"
+    assert client.model == "openai/gpt-oss-120b"
+    assert "gsk_test_dummy_secret_value" not in repr(client)
+
+
+@pytest.mark.asyncio
+async def test_groq_client_handles_429_and_timeout_without_key_leak():
+    secret = "gsk_super_secret_do_not_leak"
+    client = OpenAILLMClient(
+        api_key=secret,
+        base_url="https://api.groq.com/openai/v1",
+        model="openai/gpt-oss-120b",
+        max_retries=2,
+    )
+
+    class _FakeResp429:
+        status_code = 429
+        headers = {"Retry-After": "0.01"}
+        request = httpx.Request(
+            "POST", "https://api.groq.com/openai/v1/chat/completions"
+        )
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def aread(self):
+            return b""
+
+    class _FakeAsyncClient429:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        def stream(self, *args, **kwargs):
+            return _FakeResp429()
+
+    with patch("app.retrieval.qa.httpx.AsyncClient", _FakeAsyncClient429):
+        with pytest.raises(RuntimeError) as exc:
+            await client.generate_answer("sys", "usr", [], "q?")
+        assert "429" in str(exc.value)
+        assert secret not in str(exc.value)
+
+    class _FakeAsyncClientTimeout:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        def stream(self, *args, **kwargs):
+            raise httpx.ReadTimeout("timed out")
+
+    with patch("app.retrieval.qa.httpx.AsyncClient", _FakeAsyncClientTimeout):
+        with pytest.raises(RuntimeError) as exc:
+            await client.generate_answer("sys", "usr", [], "q?")
+        assert "timed out" in str(exc.value).lower()
+        assert secret not in str(exc.value)

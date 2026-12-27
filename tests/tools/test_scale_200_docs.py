@@ -36,7 +36,6 @@ import time
 import uuid
 from typing import Any
 
-os.environ["ENABLE_INLINE_WORKER"] = "0"
 os.environ["USE_FALLBACK_EMBEDDINGS"] = "1"
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "../..")))
@@ -162,6 +161,18 @@ async def setup_test_tenants() -> dict[str, dict[str, Any]]:
 
 
 async def run_scale_test() -> dict[str, Any]:
+    prev_inline = os.environ.get("ENABLE_INLINE_WORKER")
+    os.environ["ENABLE_INLINE_WORKER"] = "0"
+    try:
+        return await _run_scale_test_impl()
+    finally:
+        if prev_inline is None:
+            os.environ.pop("ENABLE_INLINE_WORKER", None)
+        else:
+            os.environ["ENABLE_INLINE_WORKER"] = prev_inline
+
+
+async def _run_scale_test_impl() -> dict[str, Any]:
     print("=" * 80)
     print("STARTING TEST A: 200+ DOCUMENT SCALE INGESTION ACROSS 3 TENANTS")
     print("=" * 80)
@@ -186,15 +197,15 @@ async def run_scale_test() -> dict[str, Any]:
     # 3. Spawn real worker subprocess
     worker_env = dict(
         os.environ,
+        DEBUG="false",
         USE_FALLBACK_EMBEDDINGS="1",
         ENABLE_INLINE_WORKER="0",  # Guarantee queue processing via external worker
     )
     worker_proc = subprocess.Popen(
         [sys.executable, "-m", "app.ingestion.worker", "--poll-timeout", "1"],
         env=worker_env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
     )
     logger.info("Spawned worker subprocess (PID: %d)", worker_proc.pid)
 

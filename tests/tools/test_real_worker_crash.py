@@ -33,7 +33,8 @@ import time
 import uuid
 from typing import Any
 
-os.environ["ENABLE_INLINE_WORKER"] = "0"
+import pytest
+
 os.environ["USE_FALLBACK_EMBEDDINGS"] = "1"
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "../..")))
@@ -134,7 +135,7 @@ async def run_clean_baseline_count(content: bytes, filename: str) -> int:
     return len(chunks)
 
 
-async def test_crash_stage(stage_num: int, baseline_chunks: int) -> dict[str, Any]:
+async def _run_crash_stage(stage_num: int, baseline_chunks: int) -> dict[str, Any]:
     print(f"\n--- EXECUTING TEST B: CRASH STAGE {stage_num} ---")
     r = redis.Redis.from_url(settings.REDIS_URL, decode_responses=True)
     r.delete("rag:jobs:ingestion", "rag:jobs:processing")
@@ -355,7 +356,7 @@ async def test_crash_stage(stage_num: int, baseline_chunks: int) -> dict[str, An
     return stage_result
 
 
-async def test_poisonous_dead_letter() -> dict[str, Any]:
+async def _run_poisonous_dead_letter() -> dict[str, Any]:
     print(
         "\n--- EXECUTING TEST B: POISONOUS DOCUMENT DEAD-LETTER & BOUNDED RETRIES ---"
     )
@@ -472,6 +473,18 @@ async def test_poisonous_dead_letter() -> dict[str, Any]:
 
 
 async def run_all_crash_tests() -> dict[str, Any]:
+    prev_inline = os.environ.get("ENABLE_INLINE_WORKER")
+    os.environ["ENABLE_INLINE_WORKER"] = "0"
+    try:
+        return await _run_all_crash_tests_impl()
+    finally:
+        if prev_inline is None:
+            os.environ.pop("ENABLE_INLINE_WORKER", None)
+        else:
+            os.environ["ENABLE_INLINE_WORKER"] = prev_inline
+
+
+async def _run_all_crash_tests_impl() -> dict[str, Any]:
     print("=" * 80)
     print("STARTING TEST B: REAL WORKER CRASH & IDEMPOTENCY RECOVERY PROOF")
     print("=" * 80)
@@ -488,10 +501,10 @@ async def run_all_crash_tests() -> dict[str, Any]:
 
     stage_results = []
     for stage in [1, 2, 3, 4]:
-        res = await test_crash_stage(stage, baseline_chunks=baseline_chunk_count)
+        res = await _run_crash_stage(stage, baseline_chunks=baseline_chunk_count)
         stage_results.append(res)
 
-    dead_letter_res = await test_poisonous_dead_letter()
+    dead_letter_res = await _run_poisonous_dead_letter()
 
     print("\n" + "=" * 80)
     print("TEST B: WORKER CRASH & IDEMPOTENCY FINAL REPORT")
@@ -511,6 +524,13 @@ async def run_all_crash_tests() -> dict[str, Any]:
         "dead_letter_result": dead_letter_res,
         "verdict": "PASS",
     }
+
+
+@pytest.mark.asyncio
+async def test_real_worker_crash_and_dead_letter() -> None:
+    """Pytest entrypoint verifying all 4 worker crash stages and dead-lettering."""
+    result = await run_all_crash_tests()
+    assert result["verdict"] == "PASS"
 
 
 if __name__ == "__main__":

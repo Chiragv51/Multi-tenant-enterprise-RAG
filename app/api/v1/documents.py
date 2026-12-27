@@ -393,6 +393,7 @@ async def _handle_document_ingestion_upload(
     )
     session.add(job)
     await session.flush()
+    await query_cache.invalidate_tenant(ctx.tenant_id)
 
     # Enqueue background ingestion task with safe failure handling
     try:
@@ -599,6 +600,7 @@ async def update_document(
     )
     session.add(job)
     await session.flush()
+    await query_cache.invalidate_tenant(ctx.tenant_id)
 
     # Enqueue background ingestion
     ingestion_queue.enqueue_job(
@@ -606,7 +608,6 @@ async def update_document(
         tenant_id=ctx.tenant_id,
         document_id=doc.id,
     )
-    await query_cache.invalidate_tenant(ctx.tenant_id)
 
     return DocumentUploadResponse(
         document_id=doc.id,

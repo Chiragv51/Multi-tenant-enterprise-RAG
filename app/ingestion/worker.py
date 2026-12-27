@@ -19,8 +19,11 @@ import uuid
 from typing import Any
 
 import redis
+from sqlalchemy import select
 
 from app.core.config import get_settings
+from app.db.admin_session import AsyncAdminSessionLocal
+from app.db.models import IngestionJob, JobStatus
 from app.ingestion.pipeline import IngestionPipeline, ingestion_pipeline
 
 logging.basicConfig(
@@ -114,6 +117,18 @@ class IngestionWorker:
 
                 # Remove from processing list once execution completes (success or dead-letter)
                 self._redis.lrem(REDIS_PROCESSING_KEY, 1, payload_str)
+                if not success and max_jobs is None:
+                    async with AsyncAdminSessionLocal() as session:
+                        status_val = (
+                            await session.execute(
+                                select(IngestionJob.status).where(
+                                    IngestionJob.id == job_id
+                                )
+                            )
+                        ).scalar_one_or_none()
+                    if status_val == JobStatus.retrying:
+                        self._redis.rpush(REDIS_QUEUE_KEY, payload_str)
+                        logger.info("Re-queued retrying job %s", job_id)
                 jobs_processed += 1
                 logger.info("Job %s finished with status: success=%s", job_id, success)
 

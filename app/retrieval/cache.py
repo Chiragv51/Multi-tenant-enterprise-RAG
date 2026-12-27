@@ -10,6 +10,7 @@ Security guarantees:
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -42,17 +43,25 @@ class TenantQueryCache:
         )
         self._enabled = enabled if enabled is not None else settings.QUERY_CACHE_ENABLED
         self._client: aioredis.Redis | None = None
+        self._loop: asyncio.AbstractEventLoop | None = None
 
     def _get_client(self) -> aioredis.Redis | None:
         if not self._enabled:
             return None
-        if self._client is None:
+        try:
+            running_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            running_loop = None
+        if self._client is None or (
+            self._loop is not None and self._loop is not running_loop
+        ):
             self._client = aioredis.from_url(
                 self._redis_url,
                 decode_responses=True,
                 socket_connect_timeout=1.0,
                 socket_timeout=1.0,
             )
+            self._loop = running_loop
         return self._client
 
     @staticmethod

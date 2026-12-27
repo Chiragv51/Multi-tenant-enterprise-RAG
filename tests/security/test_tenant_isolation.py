@@ -32,6 +32,7 @@ app_engine = create_async_engine(
     settings.APP_DATABASE_URL,
     echo=False,
     poolclass=NullPool,
+    connect_args={"timeout": 30},
 )
 AppSessionLocal = async_sessionmaker(
     bind=app_engine,
@@ -39,6 +40,12 @@ AppSessionLocal = async_sessionmaker(
     expire_on_commit=False,
     autoflush=False,
 )
+
+
+@pytest.fixture(autouse=True)
+async def dispose_local_app_engine():
+    yield
+    await app_engine.dispose()
 
 
 @pytest.fixture

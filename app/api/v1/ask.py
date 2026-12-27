@@ -8,14 +8,14 @@ import time
 import uuid
 from collections.abc import AsyncIterator
 
-from fastapi import APIRouter, Depends, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import JSONResponse, StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.rate_limit import enforce_rate_limit
 from app.core.tenant import TenantContext
 from app.db.models import UsageEvent
-from app.db.session import get_current_tenant_db
+from app.db.session import AsyncSessionLocal, get_current_tenant_db, set_tenant_context
 from app.observability.metrics import (
     CACHE_EVENTS_TOTAL,
     LLM_TOKENS_TOTAL,
@@ -64,6 +64,32 @@ async def _record_usage(
         await session.flush()
     except Exception as err:
         logger.warning("Failed to record usage_event: %s", err)
+
+
+async def _record_usage_scoped(
+    tenant_id: uuid.UUID,
+    user_id: uuid.UUID,
+    in_tokens: int,
+    out_tokens: int,
+    latency_ms: int,
+    cost: float = 0.0,
+) -> None:
+    """Persist a single UsageEvent inside a fresh, RLS-scoped rag_app transaction."""
+    try:
+        async with AsyncSessionLocal() as scoped_session:
+            async with scoped_session.begin():
+                await set_tenant_context(scoped_session, tenant_id)
+                event = UsageEvent(
+                    tenant_id=tenant_id,
+                    user_id=user_id,
+                    query_tokens=in_tokens,
+                    answer_tokens=out_tokens,
+                    cost=cost,
+                    latency_ms=latency_ms,
+                )
+                scoped_session.add(event)
+    except Exception as err:
+        logger.warning("Failed to record scoped usage_event: %s", err)
 
 
 @router.post("/ask", status_code=status.HTTP_200_OK)
@@ -236,12 +262,19 @@ async def ask_question(
     llm = get_llm_client()
 
     if not req.stream:
-        result = await llm.generate_answer(
-            system_prompt=system_prompt,
-            user_prompt=user_prompt,
-            chunks=relevant_chunks,
-            question=req.question,
-        )
+        try:
+            result = await llm.generate_answer(
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                chunks=relevant_chunks,
+                question=req.question,
+            )
+        except RuntimeError as err:
+            logger.warning("LLM generation failed request_id=%s: %s", request_id, err)
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="LLM provider temporarily unavailable.",
+            ) from err
         latency_ms = max(1, (time.perf_counter_ns() - start_ns) // 1_000_000)
         tokens_dict = {
             "in": result.usage.in_tokens,
@@ -288,6 +321,7 @@ async def ask_question(
     async def event_stream() -> AsyncIterator[str]:
         collected_tokens: list[str] = []
         in_tokens = estimate_tokens(system_prompt) + estimate_tokens(user_prompt)
+        usage_recorded = False
         try:
             async for token in llm.stream_answer(
                 system_prompt=system_prompt,
@@ -302,6 +336,15 @@ async def ask_question(
                     latency_ms = max(
                         1, (time.perf_counter_ns() - start_ns) // 1_000_000
                     )
+                    if not usage_recorded:
+                        await _record_usage_scoped(
+                            tenant_id=ctx.tenant_id,
+                            user_id=ctx.user_id,
+                            in_tokens=in_tokens,
+                            out_tokens=0,
+                            latency_ms=latency_ms,
+                        )
+                        usage_recorded = True
                     yield _format_sse(
                         "done",
                         {
@@ -338,14 +381,15 @@ async def ask_question(
                     "tokens": tokens_dict,
                 },
             )
-            await _record_usage(
-                session=session,
-                tenant_id=ctx.tenant_id,
-                user_id=ctx.user_id,
-                in_tokens=in_tokens,
-                out_tokens=out_tokens,
-                latency_ms=latency_ms,
-            )
+            if not usage_recorded:
+                await _record_usage_scoped(
+                    tenant_id=ctx.tenant_id,
+                    user_id=ctx.user_id,
+                    in_tokens=in_tokens,
+                    out_tokens=out_tokens,
+                    latency_ms=latency_ms,
+                )
+                usage_recorded = True
 
             yield _format_sse("citations", citations_data)
             yield _format_sse(
