@@ -21,7 +21,7 @@ from datetime import timedelta
 
 import pytest
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import select
+from sqlalchemy import select, text
 
 from app.core.security import create_access_token
 from app.db.models import Group, Tenant, User, UserGroup
@@ -35,6 +35,9 @@ async def seeded_user_token() -> dict[str, str | uuid.UUID | list[str]]:
     unique_suffix = uuid.uuid4().hex[:8]
     async with AsyncSessionLocal() as session:
         async with session.begin():
+            await session.execute(
+                text("SELECT set_config('app.tenant_lookup_hint', 'citycare', true)")
+            )
             tenant_stmt = select(Tenant).where(Tenant.name == "CityCare")
             tenant = (await session.execute(tenant_stmt)).scalar_one()
             tenant_id = tenant.id
