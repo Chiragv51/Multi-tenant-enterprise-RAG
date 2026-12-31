@@ -411,11 +411,24 @@ async def validation_exception_handler(
     )
 
 
+def _cors_error_headers(request: Request, request_id: str) -> dict[str, str]:
+    headers = {"X-Request-ID": request_id}
+    origin = request.headers.get("origin")
+    if origin and origin in settings.cors_origins_list:
+        headers["Access-Control-Allow-Origin"] = origin
+        headers["Access-Control-Allow-Credentials"] = "true"
+        headers["Vary"] = "Origin"
+    return headers
+
+
+@app.exception_handler(SQLAlchemyError)
+@app.exception_handler(OSError)
 @app.exception_handler(Exception)
 async def unhandled_exception_handler(request: Request, exc: Exception) -> JSONResponse:
     request_id = getattr(request.state, "request_id", None) or sanitize_request_id(
         request.headers.get("X-Request-ID")
     )
+    headers = _cors_error_headers(request, request_id)
     is_db_err = isinstance(exc, (SQLAlchemyError, OSError)) or type(
         exc
     ).__module__.startswith("asyncpg")
@@ -427,7 +440,7 @@ async def unhandled_exception_handler(request: Request, exc: Exception) -> JSONR
         )
         return JSONResponse(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            headers={"X-Request-ID": request_id},
+            headers=headers,
             content={
                 "error": {
                     "code": "SERVICE_UNAVAILABLE",
@@ -442,7 +455,7 @@ async def unhandled_exception_handler(request: Request, exc: Exception) -> JSONR
     )
     return JSONResponse(
         status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-        headers={"X-Request-ID": request_id},
+        headers=headers,
         content={
             "error": {
                 "code": "INTERNAL_SERVER_ERROR",

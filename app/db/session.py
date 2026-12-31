@@ -3,10 +3,10 @@
 import uuid
 from collections.abc import AsyncGenerator
 from typing import Any
-from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 from fastapi import HTTPException, Request, status
 from sqlalchemy import text
+from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import (
     AsyncSession,
     async_sessionmaker,
@@ -20,13 +20,16 @@ settings = get_settings()
 
 
 def _asyncpg_engine_config(raw_url: str) -> tuple[str, dict[str, Any]]:
-    """Normalize postgresql+asyncpg URL and translate sslmode into asyncpg connect_args."""
-    parsed = urlparse(raw_url)
-    query_params = dict(parse_qsl(parsed.query, keep_blank_values=True))
-    sslmode = query_params.pop("sslmode", "").lower()
-    ssl_param = query_params.pop("ssl", "").lower()
+    """Normalize PostgreSQL URL to postgresql+asyncpg and configure asyncpg SSL safely."""
+    url = make_url(raw_url)
+    if url.drivername in {"postgres", "postgresql", "postgresql+psycopg2"}:
+        url = url.set(drivername="postgresql+asyncpg")
 
-    clean_url = urlunparse(parsed._replace(query=urlencode(query_params)))
+    query = dict(url.query)
+    sslmode = str(query.pop("sslmode", "")).lower()
+    ssl_param = str(query.pop("ssl", "")).lower()
+    url = url.set(query=query)
+
     connect_args: dict[str, Any] = {}
     if (
         settings.DB_SSL_REQUIRE
@@ -34,7 +37,7 @@ def _asyncpg_engine_config(raw_url: str) -> tuple[str, dict[str, Any]]:
         or ssl_param in {"true", "require", "1"}
     ):
         connect_args["ssl"] = "require"
-    return clean_url, connect_args
+    return url.render_as_string(hide_password=False), connect_args
 
 
 _app_db_url, _app_connect_args = _asyncpg_engine_config(settings.APP_DATABASE_URL)

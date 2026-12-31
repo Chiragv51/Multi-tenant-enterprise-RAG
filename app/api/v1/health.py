@@ -1,3 +1,6 @@
+import asyncio
+import logging
+
 import redis.asyncio as aioredis
 from fastapi import APIRouter, Response, status
 from pydantic import BaseModel
@@ -6,6 +9,7 @@ from sqlalchemy import text
 from app.core.config import get_settings
 from app.db.session import AsyncSessionLocal
 
+logger = logging.getLogger("api.health")
 router = APIRouter(tags=["Health"])
 
 
@@ -41,8 +45,11 @@ async def readiness_check(response: Response) -> ReadinessResponse:
 
     try:
         async with AsyncSessionLocal() as session:
-            await session.execute(text("SELECT 1"))
-    except Exception:
+            await asyncio.wait_for(session.execute(text("SELECT 1")), timeout=5.0)
+    except Exception as err:
+        logger.warning(
+            "Readiness PostgreSQL check failed (error_type=%s)", type(err).__name__
+        )
         pg_status = "unavailable"
 
     try:
