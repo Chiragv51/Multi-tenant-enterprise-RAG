@@ -35,6 +35,7 @@ async function parseError(res: Response): Promise<string> {
         .map((d: { msg?: string }) => d.msg || JSON.stringify(d))
         .join("; ");
     }
+    if (typeof data?.error?.message === "string") return data.error.message;
     if (typeof data?.message === "string") return data.message;
   } catch {
     // ignore json parse failure

@@ -10,6 +10,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
 from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.routing import Match
@@ -80,22 +81,6 @@ app = FastAPI(
 
 if settings.allowed_hosts_list != ["*"]:
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=settings.allowed_hosts_list)
-
-if settings.cors_origins_list:
-    app.add_middleware(
-        CORSMiddleware,
-        allow_origins=settings.cors_origins_list,
-        allow_credentials=True,
-        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-        allow_headers=[
-            "Authorization",
-            "X-API-Key",
-            "X-Tenant-ID",
-            "X-Request-ID",
-            "Content-Type",
-            "Accept",
-        ],
-    )
 
 
 @app.middleware("http")
@@ -426,6 +411,49 @@ async def validation_exception_handler(
     )
 
 
+@app.exception_handler(Exception)
+async def unhandled_exception_handler(request: Request, exc: Exception) -> JSONResponse:
+    request_id = getattr(request.state, "request_id", None) or sanitize_request_id(
+        request.headers.get("X-Request-ID")
+    )
+    is_db_err = isinstance(exc, (SQLAlchemyError, OSError)) or type(
+        exc
+    ).__module__.startswith("asyncpg")
+    if is_db_err:
+        logging.getLogger("api.error").error(
+            "Database/service unavailable (request_id=%s, error_type=%s)",
+            request_id,
+            type(exc).__name__,
+        )
+        return JSONResponse(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            headers={"X-Request-ID": request_id},
+            content={
+                "error": {
+                    "code": "SERVICE_UNAVAILABLE",
+                    "message": "Database service is temporarily unavailable.",
+                    "request_id": request_id,
+                },
+                "detail": "Database service is temporarily unavailable.",
+            },
+        )
+    logging.getLogger("api.error").exception(
+        "Unhandled exception (request_id=%s)", request_id
+    )
+    return JSONResponse(
+        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+        headers={"X-Request-ID": request_id},
+        content={
+            "error": {
+                "code": "INTERNAL_SERVER_ERROR",
+                "message": "An unexpected internal error occurred.",
+                "request_id": request_id,
+            },
+            "detail": "An unexpected internal error occurred.",
+        },
+    )
+
+
 # Mount health check endpoints at both /health and /v1/health
 app.include_router(health_router, prefix="")
 app.include_router(health_router, prefix="/v1")
@@ -512,3 +540,21 @@ async def get_current_user_context(request: Request):
         "principal_type": ctx.principal_type,
         "api_key_id": str(ctx.api_key_id) if ctx.api_key_id else None,
     }
+
+
+# Register CORSMiddleware last so it wraps all HTTP middlewares and exception responses
+if settings.cors_origins_list:
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=settings.cors_origins_list,
+        allow_credentials=True,
+        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+        allow_headers=[
+            "Authorization",
+            "X-API-Key",
+            "X-Tenant-ID",
+            "X-Request-ID",
+            "Content-Type",
+            "Accept",
+        ],
+    )
