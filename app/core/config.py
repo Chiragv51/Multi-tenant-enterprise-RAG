@@ -158,6 +158,15 @@ class Settings(BaseSettings):
                 raise ValueError(
                     "In demo mode, APP_DATABASE_URL must use a non-superuser, NOBYPASSRLS role (e.g. rag_app), never postgres."
                 )
+            app_host = (parsed_app.hostname or "").lower()
+            if app_host in {"", "postgres", "localhost", "127.0.0.1"}:
+                raise ValueError(
+                    "In demo mode, APP_DATABASE_URL must point to the cloud database host, not a local-only hostname."
+                )
+            if unquote(parsed_app.password or "") == "rag_app_password":
+                raise ValueError(
+                    "In demo mode, APP_DATABASE_URL cannot use a development placeholder password."
+                )
             return self
         if env_lower != "production":
             return self

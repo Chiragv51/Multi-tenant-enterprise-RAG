@@ -172,3 +172,22 @@ async def test_auth_token_db_failure_returns_503_with_cors_header():
     assert res.status_code == 503
     assert res.headers.get("access-control-allow-origin") == origin
     assert "DATABASE_URL" not in res.text
+
+
+def test_demo_mode_rejects_local_host_and_placeholder_password(monkeypatch):
+    for bad_url in (
+        "postgresql+asyncpg://rag_app:secret@postgres:5432/rag_enterprise_db",
+        "postgresql+asyncpg://rag_app:secret@localhost:5433/rag_enterprise_db",
+        "postgresql+asyncpg://rag_demo_app:rag_app_password@aws-0-eu-west-1.pooler.supabase.com:5432/postgres",
+    ):
+        with pytest.raises(ValueError):
+            Settings(APP_ENV="demo", APP_DATABASE_URL=bad_url)
+
+    monkeypatch.setenv(
+        "APP_DATABASE_URL",
+        "postgresql+asyncpg://rag_demo_app.proj:prod_pw@aws-0-eu-west-1.pooler.supabase.com:5432/postgres?sslmode=require",
+    )
+    monkeypatch.setenv("APP_ENV", "demo")
+    cfg = Settings()
+    assert "rag_demo_app.proj" in cfg.APP_DATABASE_URL
+    assert "@postgres:5432" not in cfg.APP_DATABASE_URL
