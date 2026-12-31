@@ -59,6 +59,12 @@ def make_headers(
     }
 
 
+@pytest.fixture(autouse=True)
+def _disable_inline_worker(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Ensure manual pipeline.process_job calls do not race with background inline worker."""
+    monkeypatch.setenv("ENABLE_INLINE_WORKER", "false")
+
+
 @pytest.mark.asyncio
 async def test_pipeline_e2e_and_pgvector_upsert():
     """Verify document flows through pipeline and inserts 384-dim embeddings into pgvector."""

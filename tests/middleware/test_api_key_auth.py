@@ -25,14 +25,18 @@ from sqlalchemy import select
 
 from app.core.security import create_access_token, generate_api_key
 from app.db.models import APIKey, Tenant, User
-from app.db.session import AsyncSessionLocal, set_tenant_context
+from app.db.session import (
+    AsyncPlatformSessionLocal,
+    AsyncSessionLocal,
+    set_tenant_context,
+)
 from app.main import app
 
 
 @pytest.fixture
 async def tenant_ids() -> tuple[uuid.UUID, uuid.UUID]:
     """Retrieve existing tenant IDs for CityCare and SecureLife."""
-    async with AsyncSessionLocal() as session:
+    async with AsyncPlatformSessionLocal() as session:
         stmt = select(Tenant.id, Tenant.name).where(
             Tenant.name.in_(["CityCare", "SecureLife"])
         )

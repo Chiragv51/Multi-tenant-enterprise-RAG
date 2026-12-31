@@ -41,7 +41,7 @@ from app.db.models import (
     User,
     UserGroup,
 )
-from app.db.session import set_tenant_context
+from app.db.session import AsyncPlatformSessionLocal, set_tenant_context
 
 settings = get_settings()
 
@@ -61,7 +61,7 @@ SessionLocal = async_sessionmaker(
 @pytest.fixture
 async def tenant_ids() -> tuple[uuid.UUID, uuid.UUID]:
     """Retrieve CityCare and SecureLife tenant IDs."""
-    async with SessionLocal() as session:
+    async with AsyncPlatformSessionLocal() as session:
         stmt = select(Tenant.id, Tenant.name).where(
             Tenant.name.in_(["CityCare", "SecureLife"])
         )
