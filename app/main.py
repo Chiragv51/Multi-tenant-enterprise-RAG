@@ -51,6 +51,9 @@ PUBLIC_PATHS: frozenset[str] = frozenset(
         "/v1/health/ready",
         "/v1/auth/token",
         "/metrics",
+        "/docs",
+        "/redoc",
+        "/openapi.json",
     }
 )
 

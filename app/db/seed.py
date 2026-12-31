@@ -34,16 +34,19 @@ from app.db.models import (
     User,
     UserGroup,
 )
+from app.db.session import _asyncpg_engine_config
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
 logger = logging.getLogger("seed")
 settings = get_settings()
 
 # Administrative seed engine uses the privileged migration/DB owner connection
+_seed_url, _seed_connect_args = _asyncpg_engine_config(settings.DATABASE_URL)
 seed_engine = create_async_engine(
-    settings.DATABASE_URL,
+    _seed_url,
     echo=False,
     pool_pre_ping=True,
+    connect_args=_seed_connect_args,
 )
 SeedSessionLocal = async_sessionmaker(
     bind=seed_engine,
